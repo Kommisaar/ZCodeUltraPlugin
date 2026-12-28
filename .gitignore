@@ -3,3 +3,4 @@
 /.downloads/
 /.zcode/
 /dist/
+/plugins/zcode-session-context/bin/

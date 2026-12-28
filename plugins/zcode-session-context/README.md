@@ -61,6 +61,8 @@ bash scripts/build-plugin-bins.sh
 
 两个脚本等价：都会执行 `cargo build --release -p zcode-session-context`，并复制到 `plugins/zcode-session-context/bin/win32-x64/zcode-session-context.exe`。
 
+`plugins/zcode-session-context/bin/` 是构建产物，不纳入 Git 跟踪（已在 `.gitignore` 中忽略）；`build-plugin-bins` 脚本与发布 CI 会生成/注入该二进制，发布 zip 中始终包含对应平台的最新构建。
+
 ```bash
 # 运行 Rust 单元测试
 cargo test --workspace
