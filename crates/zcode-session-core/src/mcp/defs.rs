@@ -1,7 +1,7 @@
 //! MCP 服务与工具的描述文案（纯数据，不引用 handler）。
 
 pub const SERVER_NAME: &str = "zcode-session-context";
-pub const SERVER_VERSION: &str = "0.7.1";
+pub const SERVER_VERSION: &str = "0.7.2";
 
 pub const SERVER_INSTRUCTIONS: &str = "ZCode 历史会话检索与任务续接（只读）。数据来自当前用户本机 ~/.zcode 下的任务索引与会话库。\n推荐流程：先用 search_sessions（关键词）或 list_sessions（最近会话）定位会话，再用 get_session 读取对话内容；在已知会话内定位具体消息用 search_messages（支持关键词或 regex=true 的 JavaScript 正则；scope=text 搜可见正文（默认），scope=tools 搜工具调用内容，scope=all 两者都搜；仅限该会话内），再用 get_session 的 message_id 参数读取该消息的前后文。\n续接历史任务、恢复中断任务或查找用户改过/撤回过的要求时，用 recall_task_context（project_path 传当前项目绝对路径，task_text 尽量原样传用户当前要求；仅检索该项目历史会话中的用户原话，附 relevant/revision/recent 候选片段）；它只提供候选证据，不判定最终有效需求，需结合原话上下文与项目实际状态核实，并用 messageId 交给 get_session 回查完整上下文。\n检索范围：search_sessions 覆盖会话标题与可见正文；search_messages 的 text 范围覆盖用户/助手的可见正文，tools 范围覆盖工具调用的名称、输入与输出/错误，均不含思考过程与隐藏/合成消息；recall_task_context 只覆盖用户可见发言。关键词模式为不区分英文大小写的纯文本子串，多个关键词（空格分隔）需全部命中；正则模式按 JavaScript RegExp 语法，可用 flags 指定 i/m/s/u/v（默认区分大小写）。\nget_session 的 session.textMessageCount 与 session.toolOnlyMessageCount 为与参数无关的分类计数；total 是当前渲染模式（renderMode）下的消息数。\n所有工具均为只读，不会修改任何会话数据；时间参数接受 ISO 8601 字符串或毫秒时间戳，返回时间为 ISO 8601（UTC）。";
 
