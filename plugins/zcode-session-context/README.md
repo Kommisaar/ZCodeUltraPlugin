@@ -21,8 +21,8 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 |---|---|
 | `crates/zcode-mcp-core` | 通用 MCP stdio 服务骨架（JSON-RPC 2.0、工具分发、协议错误与 panic 捕获） |
 | `crates/zcode-session-core` | ZCode 会话检索与任务续接核心（SQLite 只读访问、6 个工具、BM25 召回、正则子进程） |
-| `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时；上下文提醒 hook 以内部参数 `--context-guard` 运行 |
-| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、`hooks/hooks.json`（上下文提醒 hook，复用同一预编译二进制 `--context-guard`）、预编译二进制 |
+| `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时；上下文提醒 hook 以内部参数 `--context-guard` 运行；压缩后提醒 hook 以内部参数 `--compact-reminder` 运行 |
+| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、`hooks/hooks.json`（上下文提醒与压缩后提醒 hook，复用同一预编译二进制 `--context-guard` / `--compact-reminder`）、预编译二进制 |
 | `plugins/marketplace.json` | 本地测试市场目录 |
 | `marketplace.json`（仓库根） | 远程市场清单：插件条目使用 GitHub Release 的 zip 源 |
 | `.github/workflows/ci.yml` | CI：`push` 到 `main` 或 PR 时在 `windows-latest` 运行测试与 release 构建 |
@@ -37,7 +37,7 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 ```text
 src/
 ├── lib.rs
-├── entry.rs / entry/          # 子命令入口：context_guard（--context-guard）、regex_worker（--regex-worker）
+├── entry.rs / entry/          # 子命令入口：context_guard（--context-guard）、compact_reminder（--compact-reminder）、regex_worker（--regex-worker）
 ├── mcp.rs / mcp/              # MCP 工具层：defs（schema/文案）、registry（绑定）、session_query、session_read、recall_tool、common、visibility
 ├── logic.rs / logic/          # 纯逻辑（不碰 I/O）：recall、regex_scan、guard/{thresholds,state,message}
 └── infra.rs / infra/          # 基础设施：args、db、guard_io、paths、regex_process、text、time
@@ -147,6 +147,15 @@ cargo test --workspace
 - **调试**：设置 `ZCODE_CONTEXT_GUARD_DEBUG=1` 时，会把读取到的 `used`、阈值与判定结果以 JSON 写到 stderr。
 - Hook 首次运行可能需要在 ZCode 的“设置 → Hooks”中信任/启用；出错时静默 `exit 0`，不阻塞对话或工具调用。
 
+### 压缩后交接提醒 hook
+
+`hooks/hooks.json` 另声明 `SessionStart` 事件的 `matcher: "compact"`，在上下文压缩后（自动压缩或 `/compact`）以 `type: "process"` 运行同一二进制的内部子命令 `bin/win32-x64/zcode-session-context.exe --compact-reminder`（`timeoutMs: 5000`）：
+
+- 读取 stdin hook JSON，仅在 `hook_event_name = "SessionStart"` 且 `source = "compact"` 时处理；仅使用其中的 `cwd`（缺失时回退当前目录），不访问会话库或 guard 状态文件。
+- 检查项目根目录 `.handoff/latest.md` 是否为普通文件（拒绝 `.handoff` 目录或文件为符号链接的情况），不读取交接单正文。
+- 存在时通过 `hookSpecificOutput.additionalContext` 注入一条 `[zcode-session-context]` 提醒，让 agent 在不确定压缩前讨论、决定或进度时先读取交接单并核对 Git 状态、相关文件和测试；不存在、事件不匹配或出错时静默 `exit 0`，不阻塞对话。
+- 不匹配 `startup` / `resume` / `clear` 等其他 `SessionStart` 来源，不影响新会话启动。
+
 ## 错误与诊断
 
 - 参数错误、会话/消息不存在、项目目录不存在或不是绝对路径、非法正则、正则超时或内存占用超限、数据文件缺失/锁定/损坏等，均以工具错误（`isError: true`）返回中文说明与处理建议；参数错误会回显收到的值并列出支持的参数名。
@@ -158,7 +167,7 @@ cargo test --workspace
 
 ## 配置
 
-`.mcp.json` 声明 stdio 服务：`command` 通过 `${CLAUDE_PLUGIN_ROOT}` 定位内置二进制 `bin/win32-x64/zcode-session-context.exe`，无需 Node.js 或额外配置。安装后在“设置 → 插件”中可启用/禁用。上下文用量提醒 hook 与 MCP 服务共用同一预编译二进制（`--context-guard` 子命令），同样无需 Node.js；不需要该提醒时可在“设置 → Hooks”中禁用或移除 `hooks/hooks.json` 声明。
+`.mcp.json` 声明 stdio 服务：`command` 通过 `${CLAUDE_PLUGIN_ROOT}` 定位内置二进制 `bin/win32-x64/zcode-session-context.exe`，无需 Node.js 或额外配置。安装后在“设置 → 插件”中可启用/禁用。上下文用量提醒 hook（`--context-guard`）与压缩后交接提醒 hook（`--compact-reminder`）和 MCP 服务共用同一预编译二进制，同样无需 Node.js；不需要这些提醒时可在“设置 → Hooks”中禁用或移除 `hooks/hooks.json` 中的对应声明。
 
 相关环境变量（均可选）：
 

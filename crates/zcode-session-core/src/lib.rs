@@ -10,6 +10,7 @@ mod mcp;
 pub use zcode_mcp_core::{Tool, ToolError};
 
 pub use entry::context_guard::run_context_guard;
+pub use entry::compact_reminder::run_compact_reminder;
 pub use entry::regex_worker::run_regex_worker;
 pub use mcp::defs::{SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION};
 pub use mcp::registry::tool_defs;

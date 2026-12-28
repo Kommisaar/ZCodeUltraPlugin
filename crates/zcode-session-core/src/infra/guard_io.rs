@@ -99,6 +99,21 @@ pub fn read_model_config(provider_id: Option<&str>, model_id: Option<&str>) -> (
     (read("contextWindow"), read("maxOutputTokens"))
 }
 
+/// 判断项目根目录是否存在可作为交接单读取的 `.handoff/latest.md`（拒绝符号链接，不读取正文）。
+pub fn handoff_exists(cwd: &Path) -> bool {
+    let dir = cwd.join(".handoff");
+    let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    match fs::symlink_metadata(dir.join("latest.md")) {
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+        Err(_) => false,
+    }
+}
+
 pub fn fingerprint_handoff(cwd: &Path) -> Fingerprint {
     let file = cwd.join(".handoff").join("latest.md");
     let Ok(meta) = fs::symlink_metadata(&file) else {

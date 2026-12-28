@@ -1,5 +1,19 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
+            "args": ["--compact-reminder"],
+            "timeoutMs": 5000,
+            "statusMessage": "压缩后交接提醒"
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
