@@ -110,7 +110,7 @@ cargo test --workspace
 - 关键词模式匹配为不区分英文大小写的纯文本子串，多个关键词之间是 AND 关系（需在同一消息的检索范围内全部出现）。
 - 正则检索（`search_messages` 的 `regex=true`+`flags`）：按 JavaScript RegExp 语法，`flags` 支持 `i`/`m`/`s`/`u`/`v`，默认区分大小写；仅在所选 `scope` 的该会话内容内匹配（不跨会话）。每个检索单元（正文整体或单个工具字段）最多记录 200 个命中（超出时 `matchCountCapped: true`）；扫描在独立子进程（`--regex-worker`）执行，默认 10 秒超时（可用环境变量 `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` 调整，最小 50ms）后终止并返回错误，避免灾难性回溯卡住服务。
   - 父进程同时监视子进程内存占用（约每 25ms 采样一次；Windows 取工作集与提交内存的较大值，Linux 读 `/proc/<pid>/status` 的 VmRSS），超过上限默认 **512 MB** 时立即终止子进程并返回错误；可用 `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` 调整（单位 MB，`0` 表示关闭该限制）。注意：请求数据由 MCP 服务父进程加载与序列化，超大 `scope=tools` 会话在启动子进程前仍会占用父进程内存，建议尽量缩窄 `scope` 或使用 `limit`/`snippets` 控制返回，不要在内存紧张时扫描数百 MB 的会话。
-  - 正则引擎为 Rust `regress`（ECMAScript 语法，匹配索引按 UTF-16 code unit 计算；`u`/`v` 模式按 Unicode 码点处理代理对，非 `u`/`v` 模式按代理项处理以对齐 JavaScript 语义）。常见语法错误文案映射为 V8 风格，但极少数边缘语法或报错细节可能与 V8 不同。
+  - 正则引擎为 Rust `regress`（ECMAScript 语法，匹配索引按 UTF-16 code unit 计算；`u`/`v` 模式按 Unicode 码点处理代理对并启用 Unicode 大小写折叠与严格语法检查，`v` 还支持字符类集合运算；非 `u`/`v` 模式按代理项处理以对齐 JavaScript 语义）。常见语法错误文案映射为 V8 风格，但极少数边缘语法或报错细节可能与 V8 不同。
   - 文本截断与片段窗口按 UTF-16 code unit 计算以对齐 JavaScript 语义。由于 Rust 字符串不能保存未配对的代理项，若截断边界恰好落在 emoji 等非 BMP 字符中间，会保留完整字符（长度可能比旧 Node 输出多 1 个 UTF-16 单元），不会输出损坏的半个字符。
 - `tasks-index.sqlite` 中单个任务的 `searchable_text` 最多保留 200,000 字符，超长会话更靠后的内容可能未被索引；可用 `search_messages` 在会话内继续定位。
 - 归档会话默认包含在检索与列表中；已删除任务不返回。

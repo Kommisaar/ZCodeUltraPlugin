@@ -30,11 +30,17 @@ fn unicode_mode(flags: &str) -> bool {
 /// - u/v 模式按 Unicode 码点解析 pattern，配合 UTF-16 输入合并代理对；
 /// - 非 u/v 模式按 UTF-16 code unit 解析 pattern 与输入（如 emoji 拆成两个代理项）。
 fn compile_regex(source: &str, flags: &str) -> Result<regress::Regex, regress::Error> {
+    let mut parsed_flags = regress::Flags::new(flags.chars().map(u32::from));
+    if flags.contains('v') {
+        // regress 0.12 的 Flags::new 对 v 只设置 unicode_sets，但 JavaScript 的 v
+        // 隐含 u 的 Unicode 语义（Unicode 大小写折叠与严格语法检查）。
+        parsed_flags.unicode = true;
+    }
     if unicode_mode(flags) {
-        regress::Regex::with_flags(source, flags)
+        regress::Regex::with_flags(source, parsed_flags)
     } else {
         let pattern: Vec<u32> = source.encode_utf16().map(u32::from).collect();
-        regress::Regex::from_unicode(pattern.into_iter(), flags)
+        regress::Regex::from_unicode(pattern.into_iter(), parsed_flags)
     }
 }
 
@@ -221,6 +227,29 @@ mod tests {
             .iter()
             .all(|item| item["index"].as_u64().unwrap() % 2 == 0));
         assert_eq!(result["capped"], true);
+    }
+
+    #[test]
+    fn v_flag_enables_unicode_semantics() {
+        let invalid = validate_regex("{", "v").unwrap_err();
+        assert!(invalid.message.contains("无效的正则表达式"));
+        assert!(validate_regex("a{2}", "v").is_ok());
+        assert!(validate_regex("[[a-z]&&[^aeiou]]", "v").is_ok());
+
+        let unicode_icase = scan("k", "iv", "K k", 200);
+        let matches = unicode_icase["results"][0]["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0]["index"], 0);
+        assert_eq!(matches[1]["index"], 2);
+
+        let class_set = scan("[[a-z]&&[^aeiou]]", "v", "abcde", 200);
+        let indices: Vec<u64> = class_set["results"][0]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indices, vec![1, 2, 3]);
     }
 
     #[test]
