@@ -4,7 +4,7 @@
     {
       "name": "zcode-session-context",
       "source": "./zcode-session-context",
-      "version": "0.6.2",
+      "version": "0.6.3",
       "description": "检索与召回 ZCode 历史会话并通过 MCP 工具提供给 agent：关键词搜索会话、列出最近会话、读取对话记录、在会话内按关键词或正则检索正文与工具调用内容，以及任务续接时按项目召回用户原话、变更/撤回候选并读取交接单。",
       "displayName": "ZCode Session Context",
       "displayName_i18n": {
