@@ -1,0 +1,10 @@
+# 文本文件统一使用 LF（Unix 风格），包含 Windows 检出
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.exe binary
+*.dll binary
+*.pdb binary
+*.sqlite binary
+*.sqlite3 binary
+*.zip binary

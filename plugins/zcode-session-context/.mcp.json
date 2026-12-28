@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "zcode-session-context": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
+      "args": []
+    }
+  }
+}

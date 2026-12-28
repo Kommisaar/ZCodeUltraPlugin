@@ -1,0 +1,12 @@
+[package]
+name = "zcode-session-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+rusqlite.workspace = true
+regex.workspace = true
+regress.workspace = true
+chrono.workspace = true
+zcode-mcp-core = { path = "../zcode-mcp-core" }

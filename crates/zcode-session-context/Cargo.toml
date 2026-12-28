@@ -1,0 +1,12 @@
+[package]
+name = "zcode-session-context"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "zcode-session-context"
+path = "src/main.rs"
+
+[dependencies]
+zcode-mcp-core = { path = "../zcode-mcp-core" }
+zcode-session-core = { path = "../zcode-session-core" }

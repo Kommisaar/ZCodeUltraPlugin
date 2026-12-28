@@ -1,0 +1,116 @@
+# zcode-session-context
+
+ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent 提供只读检索与召回工具，用于在 ZCode 历史会话中查找讨论内容、读取对话记录、定位具体消息，以及续接任务时按项目召回用户原话、变更/撤回候选与读取交接单。
+
+## 数据来源
+
+插件只读访问当前用户本机 ZCode 默认数据目录：
+
+| 文件 | 用途 |
+|---|---|
+| `~/.zcode/v2/tasks-index.sqlite` | 任务索引：标题、工作区、时间、归档状态与可见文本 `searchable_text`，用于关键词检索、会话列表与标题补充 |
+| `~/.zcode/cli/db/db.sqlite` | 会话库（`session` / `message` / `part`）：读取完整对话、消息定位、工具调用摘要，以及按项目目录召回用户发言 |
+
+运行时要求：**无需 Node.js**。插件包内置 Windows x64 原生二进制 `bin/win32-x64/zcode-session-context.exe`（Rust 实现，内置静态编译的 SQLite）。数据目录可通过环境变量 `ZCODE_SESSION_CONTEXT_TASKS_INDEX`、`ZCODE_SESSION_CONTEXT_CLI_DB` 覆盖（可选）。
+
+## 项目结构与构建
+
+本仓库采用 Cargo workspace + 插件市场布局：
+
+| 路径 | 说明 |
+|---|---|
+| `crates/zcode-mcp-core` | 通用 MCP stdio 服务骨架（JSON-RPC 2.0、工具分发、协议错误与 panic 捕获） |
+| `crates/zcode-session-core` | ZCode 会话检索与任务续接核心（SQLite 只读访问、6 个工具、BM25 召回、正则子进程） |
+| `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时 |
+| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、预编译二进制 |
+| `plugins/marketplace.json` | 本地测试市场目录 |
+| `scripts/build-plugin-bins.ps1` | PowerShell 构建脚本：构建 release 二进制并复制到 `bin/<platform>-<arch>/` |
+| `scripts/build-plugin-bins.sh` | Bash 构建脚本（Git Bash / WSL / Linux / macOS）：同样构建并复制二进制 |
+
+构建与更新插件二进制（仅开发/发布时需要 Rust 工具链，不再依赖 Node.js；当前环境为 Rust 1.89 MSVC）：
+
+```powershell
+# PowerShell（Windows PowerShell 5.1 或 PowerShell 7）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-plugin-bins.ps1
+# 在 PowerShell 会话中（已允许执行本地脚本时也可直接运行）
+.\scripts\build-plugin-bins.ps1
+```
+
+```bash
+# Bash（Git Bash / WSL / Linux / macOS）
+bash scripts/build-plugin-bins.sh
+# 或
+./scripts/build-plugin-bins.sh
+```
+
+两个脚本等价：都会执行 `cargo build --release -p zcode-session-context`，并复制到 `plugins/zcode-session-context/bin/win32-x64/zcode-session-context.exe`。
+
+```bash
+# 运行 Rust 单元测试
+cargo test --workspace
+```
+
+当前 `.mcp.json` 按 `win32-x64` 配置；其他平台构建后需同步调整入口路径。
+
+## MCP 工具
+
+| 工具 | 说明 |
+|---|---|
+| `search_sessions` | 按关键词检索会话标题与可见文本（多个关键词需全部命中），返回会话元数据、匹配次数与上下文片段；`matchScope` 标明命中位置（`title` / `text` / `title_and_text`） |
+| `list_sessions` | 按更新时间倒序列出会话，可按工作区、时间范围、标题关键词、是否包含归档过滤 |
+| `get_session` | 读取会话对话：默认仅用户/助手的可见文本；支持 `offset`/`limit` 分页，或用 `message_id` 读取前后文；可选包含工具调用摘要与输出；返回与参数无关的 `textMessageCount` / `toolOnlyMessageCount` 计数与 `renderMode` |
+| `search_messages` | 在指定会话内检索消息（`scope`：`text` 正文 / `tools` 工具调用内容 / `all` 两者；关键词或 `regex=true` 时的 JavaScript 正则，仅限该会话内），返回命中的消息 ID 与片段，工具命中附带 `matchedTools` |
+| `recall_task_context` | 任务续接召回：按 `project_path` 匹配该项目的 ZCode 历史会话，只对用户可见发言做离线 BM25 检索，并补充命中变更/撤回词的原话与最近发言，返回带轮次、消息 ID、时间与原因（`relevant` / `revision` / `recent`）的原文片段；可选列出候选会话、读取 `.handoff/latest.md` |
+| `list_workspaces` | 列出历史会话涉及的工作区、会话数量与最近更新时间 |
+
+## 行为约定
+
+- 全部工具只读，不修改任何会话数据。
+- `search_sessions` 检索会话标题与用户/助手的可见文本。每条结果带 `titleMatched`、`textMatched` 与 `matchScope`（`title` 仅标题命中 / `text` 仅正文命中 / `title_and_text` 两者）；仅标题命中时 `textMatched=false`、`matchCount=0`、`snippets=[]`，需要查看正文可再用 `get_session`。
+- `search_messages` 的 `scope` 决定检索范围：`text`（默认，用户/助手可见正文）、`tools`（工具调用的工具名称、输入中的字符串值、输出或错误文本）、`all`（两者）。所有 `scope` 都不包含隐藏/合成消息（系统提醒、todo 提醒等）；思考过程始终不检索。工具命中时消息附 `matchedTools: [{ tool, status, matchedFields, matchCount }]`，其中 `matchedFields` 取值为 `tool` / `input` / `output`（`output` 也包含工具错误文本），片段带 `[工具 字段]` 前缀；可用 `get_session` 的 `include_tool_output=true` 查看命中的完整工具输出。加载并解析大会话的全部工具内容约 1–2 秒（tool part 可达数十 MB），属于显式开启 `tools`/`all` 的代价。
+- `get_session` 计数字段：`session.messageCount` 为原始消息行数（含隐藏/合成）；`session.textMessageCount` 为有文本的可见消息数；`session.toolOnlyMessageCount` 为仅有工具调用的可见消息数；`session.visibleMessageCount` 为两者之和，这些计数与调用参数无关。`total` 为当前 `renderMode`（`text-only` 或 `text-and-tools`）下的消息数：默认模式等于 `textMessageCount`，开启工具后等于 `textMessageCount + toolOnlyMessageCount`，`offset`/`limit`/`index` 与此口径一致。
+- `recall_task_context` 是面向任务续接的召回工具，不调用模型、不联网：
+  - **项目匹配**：`project_path` 需为绝对路径（支持 `~` 开头）；若位于 Git 仓库内，按最近的仓库根目录匹配（包含其子目录，排除嵌套仓库），否则按该目录本身精确匹配。只取 `session.directory` 属于该项目的会话，跳过已删除、子会话与归档会话（默认跳过归档，可用 `include_archived=true` 纳入）；自动跳过环境变量 `ZCODE_SESSION_ID` 指向的当前会话，并可用 `exclude_session_id` 额外排除。
+  - **只使用用户发言**：仅取可见的 `role=user` 真实用户文本消息（排除助手回复、工具调用、思考过程、合成/隐藏/`model-only` 消息以及 `semantics.origin` 非 `real_user` 的消息）；按 task-handoff 规则去除命令包装与注入噪声、遮盖常见密钥格式、跳过空洞续接词（“继续”等）；若新会话最后一条发言与传入的 `task_text` 相同则去重。
+  - **排序与召回**：中文按相邻 2/3 字切片、英文/数字按整词，按句（≤240 字符）建立 BM25 索引；`task_text` 非空时按相关性选会话（未指定且仅说“继续”时取最近会话并从其近期发言推断检索词，可通过 `list_candidates=true` 先查看候选再用 `session_ids` 指定）；每条引文带 `reason`：`relevant`（BM25 命中）、`revision`（命中变更/撤回词表，如撤回/撤销/改为/改成/最终确定/保持不变等）、`recent`（最近发言）；窗口为命中前后各 80 字符并合并重叠窗口。`partial=true` 表示原文被截断，可用 `messageId` 交给 `get_session` 回查。
+  - **定位与边界**：结果只是候选证据，不是“最终有效需求”的判定；`revision` 不代表变更已生效，需回看原话上下文。未命中不能证明没有改动（变更词表覆盖不到隐性修改）。单次最多返回 `limit`（默认 14，最大 200）条片段；`candidates` 为该项目筛选后的候选会话总数（显式传入 `session_ids` 时只扫描指定会话，`candidates` 为其中有效的会话数）。在包含上百个会话的项目上首次调用可能需要数秒（需读取各会话的用户文本 part）。与 `search_sessions`/`search_messages`/`get_session` 不同，本工具不含助手正文与工具内容，其它会话来源（Claude Code/Codex/Cline）也不在检索范围内。
+  - **交接单**：默认（`include_handoff=true` 且未显式传 `session_ids`）读取项目根目录 `.handoff/latest.md`（≤32KB，拒绝符号链接与目录外路径；超过 32KB 或读取失败会在 `warnings` 中提示并忽略），以 `handoff: { path, savedAt, text }` 返回；插件只读该文件，不负责写入，保存方式由内置 `task-handoff` 技能指导 agent 用宿主文件工具完成。
+- 关键词模式匹配为不区分英文大小写的纯文本子串，多个关键词之间是 AND 关系（需在同一消息的检索范围内全部出现）。
+- 正则检索（`search_messages` 的 `regex=true`+`flags`）：按 JavaScript RegExp 语法，`flags` 支持 `i`/`m`/`s`/`u`/`v`，默认区分大小写；仅在所选 `scope` 的该会话内容内匹配（不跨会话）。每个检索单元（正文整体或单个工具字段）最多记录 200 个命中（超出时 `matchCountCapped: true`）；扫描在独立子进程（`--regex-worker`）执行，默认 10 秒超时（可用环境变量 `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` 调整，最小 50ms）后终止并返回错误，避免灾难性回溯卡住服务。
+  - 父进程同时监视子进程内存占用（约每 25ms 采样一次；Windows 取工作集与提交内存的较大值，Linux 读 `/proc/<pid>/status` 的 VmRSS），超过上限默认 **512 MB** 时立即终止子进程并返回错误；可用 `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` 调整（单位 MB，`0` 表示关闭该限制）。注意：请求数据由 MCP 服务父进程加载与序列化，超大 `scope=tools` 会话在启动子进程前仍会占用父进程内存，建议尽量缩窄 `scope` 或使用 `limit`/`snippets` 控制返回，不要在内存紧张时扫描数百 MB 的会话。
+  - 正则引擎为 Rust `regress`（ECMAScript 语法，匹配索引按 UTF-16 code unit 计算；`u`/`v` 模式按 Unicode 码点处理代理对，非 `u`/`v` 模式按代理项处理以对齐 JavaScript 语义）。常见语法错误文案映射为 V8 风格，但极少数边缘语法或报错细节可能与 V8 不同。
+  - 文本截断与片段窗口按 UTF-16 code unit 计算以对齐 JavaScript 语义。由于 Rust 字符串不能保存未配对的代理项，若截断边界恰好落在 emoji 等非 BMP 字符中间，会保留完整字符（长度可能比旧 Node 输出多 1 个 UTF-16 单元），不会输出损坏的半个字符。
+- `tasks-index.sqlite` 中单个任务的 `searchable_text` 最多保留 200,000 字符，超长会话更靠后的内容可能未被索引；可用 `search_messages` 在会话内继续定位。
+- 归档会话默认包含在检索与列表中；已删除任务不返回。
+- 时间输入支持 ISO 8601 字符串或毫秒时间戳，输出统一为 ISO 8601（UTC）。
+
+## 内置技能
+
+插件通过 `skills/task-handoff/SKILL.md` 内置 `task-handoff` 技能（在 `plugin.json` 中以 `"skills": "./skills"` 声明），用于：
+
+- **新会话接手**：用户说“继续上次的工作”“恢复中断的任务”“按之前改过的需求接着做”“resume the previous session”等时，指导 agent 调用 `recall_task_context` 召回项目历史中的用户原话与变更/撤回候选，用 `get_session`/`search_messages` 回查原话，再用宿主工具核实 Git 状态、文件与测试后继续未完成的工作。
+- **计划换会话**：仅在用户要求保存或准备交接时，由 agent 使用宿主文件工具按 `task / decision / state / check` 四字段写入项目根目录 `.handoff/latest.md`（不通过插件写入；不写入密钥、个人信息或完整日志，不自动提交）。
+
+工具本身只提供证据，不判断哪条要求最终有效；具体核实纪律与边界见该 `SKILL.md`。
+
+## 错误与诊断
+
+- 参数错误、会话/消息不存在、项目目录不存在或不是绝对路径、非法正则、正则超时或内存占用超限、数据文件缺失/锁定/损坏等，均以工具错误（`isError: true`）返回中文说明与处理建议；参数错误会回显收到的值并列出支持的参数名。
+- 单条损坏的消息或 part JSON 会被静默跳过（不参与渲染/检索），不会导致整个调用失败。
+- 只有 SQLite 错误会被翻译成“读取数据库失败 + 处理建议”；其他未预期异常按内部错误处理：详情写入 stderr，返回说明中带有工具名并提示查看 MCP 服务日志。
+- 协议层问题（未知工具、未知方法、非法请求、参数不是对象）返回标准 JSON-RPC 错误；未知工具会附带可用工具列表。
+- 所有查询只读；SQLite 锁库时最长等待约 3 秒（`busy_timeout`）。
+
+## 配置
+
+`.mcp.json` 声明 stdio 服务：`command` 通过 `${CLAUDE_PLUGIN_ROOT}` 定位内置二进制 `bin/win32-x64/zcode-session-context.exe`，无需 Node.js 或额外配置。安装后在“设置 → 插件”中可启用/禁用。
+
+相关环境变量（均可选）：
+
+| 变量 | 作用 |
+|---|---|
+| `ZCODE_SESSION_CONTEXT_TASKS_INDEX` | 覆盖任务索引路径（默认 `~/.zcode/v2/tasks-index.sqlite`） |
+| `ZCODE_SESSION_CONTEXT_CLI_DB` | 覆盖会话库路径（默认 `~/.zcode/cli/db/db.sqlite`） |
+| `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` | 正则扫描超时毫秒数，默认 10000，最小 50 |
+| `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` | 正则工作子进程内存上限（MB），默认 512；`0` 表示关闭该限制 |
+| `ZCODE_SESSION_ID` | 当前会话 ID；`recall_task_context` 自动排除该会话 |
