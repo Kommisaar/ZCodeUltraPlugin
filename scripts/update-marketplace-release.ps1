@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$Tag,
     [Parameter(Mandatory = $true)][string]$Sha256,
-    [string]$Repository = "Kommisaar/ZCodeUltraPlugin",
+    [string]$Repository = "Kommisaar/ZCodeUltraPlugins",
     [string]$ManifestPath
 )
 
