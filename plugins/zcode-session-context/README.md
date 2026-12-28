@@ -22,7 +22,7 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 | `crates/zcode-mcp-core` | 通用 MCP stdio 服务骨架（JSON-RPC 2.0、工具分发、协议错误与 panic 捕获） |
 | `crates/zcode-session-core` | ZCode 会话检索与任务续接核心（SQLite 只读访问、6 个工具、BM25 召回、正则子进程） |
 | `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时 |
-| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、预编译二进制 |
+| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、预编译二进制 |
 | `plugins/marketplace.json` | 本地测试市场目录 |
 | `scripts/build-plugin-bins.ps1` | PowerShell 构建脚本：构建 release 二进制并复制到 `bin/<platform>-<arch>/` |
 | `scripts/build-plugin-bins.sh` | Bash 构建脚本（Git Bash / WSL / Linux / macOS）：同样构建并复制二进制 |
@@ -93,6 +93,17 @@ cargo test --workspace
 - **计划换会话**：仅在用户要求保存或准备交接时，由 agent 使用宿主文件工具按 `task / decision / state / check` 四字段写入项目根目录 `.handoff/latest.md`（不通过插件写入；不写入密钥、个人信息或完整日志，不自动提交）。
 
 工具本身只提供证据，不判断哪条要求最终有效；具体核实纪律与边界见该 `SKILL.md`。
+
+### 斜杠命令
+
+插件声明 `commands/task-handoff/` 下的两个命令，分别明确恢复与保存意图；命令正文会按需加载 `task-handoff` 技能（已加载时不重复加载）：
+
+| 命令 | 用途 |
+|---|---|
+| `/task-handoff:restore` | 恢复上次工作、继续中断任务或核对历史要求；走“在新会话接手”流程，不写交接单 |
+| `/task-handoff:save` | 整理当前任务进度并写入 `.handoff/latest.md`；走“计划换会话”流程，不执行恢复流程 |
+
+两个命令都接受可选的补充说明参数；无需用参数表达“恢复还是保存”。
 
 ## 错误与诊断
 
