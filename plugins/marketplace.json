@@ -1,5 +1,5 @@
 {
-  "name": "dev-zcodeultraplugin-1c367bb4",
+  "name": "zcode-ultra-plugins",
   "plugins": [
     {
       "name": "zcode-session-context",
