@@ -69,12 +69,13 @@ cargo test --workspace
 - `search_sessions` 检索会话标题与用户/助手的可见文本。每条结果带 `titleMatched`、`textMatched` 与 `matchScope`（`title` 仅标题命中 / `text` 仅正文命中 / `title_and_text` 两者）；仅标题命中时 `textMatched=false`、`matchCount=0`、`snippets=[]`，需要查看正文可再用 `get_session`。
 - `search_messages` 的 `scope` 决定检索范围：`text`（默认，用户/助手可见正文）、`tools`（工具调用的工具名称、输入中的字符串值、输出或错误文本）、`all`（两者）。所有 `scope` 都不包含隐藏/合成消息（系统提醒、todo 提醒等）；思考过程始终不检索。工具命中时消息附 `matchedTools: [{ tool, status, matchedFields, matchCount }]`，其中 `matchedFields` 取值为 `tool` / `input` / `output`（`output` 也包含工具错误文本），片段带 `[工具 字段]` 前缀；可用 `get_session` 的 `include_tool_output=true` 查看命中的完整工具输出。加载并解析大会话的全部工具内容约 1–2 秒（tool part 可达数十 MB），属于显式开启 `tools`/`all` 的代价。
 - `get_session` 计数字段：`session.messageCount` 为原始消息行数（含隐藏/合成）；`session.textMessageCount` 为有文本的可见消息数；`session.toolOnlyMessageCount` 为仅有工具调用的可见消息数；`session.visibleMessageCount` 为两者之和，这些计数与调用参数无关。`total` 为当前 `renderMode`（`text-only` 或 `text-and-tools`）下的消息数：默认模式等于 `textMessageCount`，开启工具后等于 `textMessageCount + toolOnlyMessageCount`，`offset`/`limit`/`index` 与此口径一致。
+- `get_session` 的响应内容预算约 100,000 字符（按消息文本与工具摘要的 UTF-16 长度估算，不含 MCP 返回包装；同一结果同时写入 `content[].text` 与 `structuredContent` 时实际报文约再翻一倍）。传 `message_id` 时会优先保留锚点消息，再在预算内向两侧扩展前后文；预算导致部分上下文未返回时带 `budgetTruncated=true`，分页字段 `offset`/`nextOffset` 指向实际返回的窗口。单条消息超过预算时仍至少返回该消息（或锚点）。
 - `recall_task_context` 是面向任务续接的召回工具，不调用模型、不联网：
-  - **项目匹配**：`project_path` 需为绝对路径（支持 `~` 开头）；若位于 Git 仓库内，按最近的仓库根目录匹配（包含其子目录，排除嵌套仓库），否则按该目录本身精确匹配。只取 `session.directory` 属于该项目的会话，跳过已删除、子会话与归档会话（默认跳过归档，可用 `include_archived=true` 纳入）；自动跳过环境变量 `ZCODE_SESSION_ID` 指向的当前会话，并可用 `exclude_session_id` 额外排除。
+  - **项目匹配**：`project_path` 需为绝对路径（支持 `~` 开头）；若位于 Git 仓库内，按最近的仓库根目录匹配（包含其子目录，排除嵌套仓库），否则按该目录本身精确匹配。只取 `session.directory` 属于该项目的会话，跳过已删除、子会话与归档会话（默认跳过归档，可用 `include_archived=true` 纳入）；可用 `exclude_session_id` 排除当前会话。服务进程若能读取环境变量 `ZCODE_SESSION_ID`（如直接运行二进制）也会自动排除其指向的会话；ZCode 宿主当前启动插件 MCP 进程时不注入该变量，因此在宿主内请从 Bash 工具读取 `$ZCODE_SESSION_ID` 后显式传入 `exclude_session_id`（或手动查看候选并排除当前会话）。
   - **只使用用户发言**：仅取可见的 `role=user` 真实用户文本消息（排除助手回复、工具调用、思考过程、合成/隐藏/`model-only` 消息以及 `semantics.origin` 非 `real_user` 的消息）；按 task-handoff 规则去除命令包装与注入噪声、遮盖常见密钥格式、跳过空洞续接词（“继续”等）；若新会话最后一条发言与传入的 `task_text` 相同则去重。
   - **排序与召回**：中文按相邻 2/3 字切片、英文/数字按整词，按句（≤240 字符）建立 BM25 索引；`task_text` 非空时按相关性选会话（未指定且仅说“继续”时取最近会话并从其近期发言推断检索词，可通过 `list_candidates=true` 先查看候选再用 `session_ids` 指定）；每条引文带 `reason`：`relevant`（BM25 命中）、`revision`（命中变更/撤回词表，如撤回/撤销/改为/改成/最终确定/保持不变等）、`recent`（最近发言）；窗口为命中前后各 80 字符并合并重叠窗口。`partial=true` 表示原文被截断，可用 `messageId` 交给 `get_session` 回查。
   - **定位与边界**：结果只是候选证据，不是“最终有效需求”的判定；`revision` 不代表变更已生效，需回看原话上下文。未命中不能证明没有改动（变更词表覆盖不到隐性修改）。单次最多返回 `limit`（默认 14，最大 200）条片段；`candidates` 为该项目筛选后的候选会话总数（显式传入 `session_ids` 时只扫描指定会话，`candidates` 为其中有效的会话数）。在包含上百个会话的项目上首次调用可能需要数秒（需读取各会话的用户文本 part）。与 `search_sessions`/`search_messages`/`get_session` 不同，本工具不含助手正文与工具内容，其它会话来源（Claude Code/Codex/Cline）也不在检索范围内。
-  - **交接单**：默认（`include_handoff=true` 且未显式传 `session_ids`）读取项目根目录 `.handoff/latest.md`（≤32KB，拒绝符号链接与目录外路径；超过 32KB 或读取失败会在 `warnings` 中提示并忽略），以 `handoff: { path, savedAt, text }` 返回；插件只读该文件，不负责写入，保存方式由内置 `task-handoff` 技能指导 agent 用宿主文件工具完成。
+  - **交接单**：默认（`include_handoff=true` 且未显式传 `session_ids`）读取项目根目录 `.handoff/latest.md`（≤32KB，拒绝符号链接与目录外路径；超过 32KB 或读取失败会在 `warnings` 中提示并忽略），以 `handoff: { path, savedAt, text, truncated }` 返回。`text` 最多返回 6400 字符（按 UTF-16 code unit 估算并做首尾省略）；文件正文更长时 `truncated=true` 并在 `warnings` 中提示，需直接读文件查看完整内容。插件只读该文件，不负责写入，保存方式由内置 `task-handoff` 技能指导 agent 用宿主文件工具完成。
 - 关键词模式匹配为不区分英文大小写的纯文本子串，多个关键词之间是 AND 关系（需在同一消息的检索范围内全部出现）。
 - 正则检索（`search_messages` 的 `regex=true`+`flags`）：按 JavaScript RegExp 语法，`flags` 支持 `i`/`m`/`s`/`u`/`v`，默认区分大小写；仅在所选 `scope` 的该会话内容内匹配（不跨会话）。每个检索单元（正文整体或单个工具字段）最多记录 200 个命中（超出时 `matchCountCapped: true`）；扫描在独立子进程（`--regex-worker`）执行，默认 10 秒超时（可用环境变量 `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` 调整，最小 50ms）后终止并返回错误，避免灾难性回溯卡住服务。
   - 父进程同时监视子进程内存占用（约每 25ms 采样一次；Windows 取工作集与提交内存的较大值，Linux 读 `/proc/<pid>/status` 的 VmRSS），超过上限默认 **512 MB** 时立即终止子进程并返回错误；可用 `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` 调整（单位 MB，`0` 表示关闭该限制）。注意：请求数据由 MCP 服务父进程加载与序列化，超大 `scope=tools` 会话在启动子进程前仍会占用父进程内存，建议尽量缩窄 `scope` 或使用 `limit`/`snippets` 控制返回，不要在内存紧张时扫描数百 MB 的会话。
@@ -98,7 +99,8 @@ cargo test --workspace
 - 参数错误、会话/消息不存在、项目目录不存在或不是绝对路径、非法正则、正则超时或内存占用超限、数据文件缺失/锁定/损坏等，均以工具错误（`isError: true`）返回中文说明与处理建议；参数错误会回显收到的值并列出支持的参数名。
 - 单条损坏的消息或 part JSON 会被静默跳过（不参与渲染/检索），不会导致整个调用失败。
 - 只有 SQLite 错误会被翻译成“读取数据库失败 + 处理建议”；其他未预期异常按内部错误处理：详情写入 stderr，返回说明中带有工具名并提示查看 MCP 服务日志。
-- 协议层问题（未知工具、未知方法、非法请求、参数不是对象）返回标准 JSON-RPC 错误；未知工具会附带可用工具列表。
+- 协议层问题（未知方法、非法请求、缺少工具名、未知工具）返回标准 JSON-RPC 错误；未知工具会附带可用工具列表。
+- 工具调用参数问题（`arguments` 不是 JSON 对象、缺少/非法参数、未知参数等）作为工具结果返回 `isError: true` 与中文说明，便于模型自行纠正。
 - 所有查询只读；SQLite 锁库时最长等待约 3 秒（`busy_timeout`）。
 
 ## 配置
@@ -113,4 +115,4 @@ cargo test --workspace
 | `ZCODE_SESSION_CONTEXT_CLI_DB` | 覆盖会话库路径（默认 `~/.zcode/cli/db/db.sqlite`） |
 | `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` | 正则扫描超时毫秒数，默认 10000，最小 50 |
 | `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` | 正则工作子进程内存上限（MB），默认 512；`0` 表示关闭该限制 |
-| `ZCODE_SESSION_ID` | 当前会话 ID；`recall_task_context` 自动排除该会话 |
+| `ZCODE_SESSION_ID` | 当前会话 ID；仅当插件 MCP 服务进程能继承该变量时（如直接运行时）`recall_task_context` 自动排除该会话。ZCode 插件宿主不注入该变量，请在宿主 Bash 中读取后通过 `exclude_session_id` 显式排除 |

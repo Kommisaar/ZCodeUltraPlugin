@@ -3,11 +3,14 @@
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zcode_mcp_core::ToolError;
 
-use crate::args::{bool_arg, int_arg, parse_date_ms, string_arg, string_array_arg};
+use crate::args::{
+    bool_arg, instant_ms_number, instant_ms_value, int_arg, string_arg, string_array_arg,
+};
 use crate::db::{read_task_titles, with_cli_db, QueryError};
 use crate::recall::{
     choose_by_task, clean_user_text, is_confirmation_text, is_vague_text,
@@ -16,10 +19,11 @@ use crate::recall::{
 use crate::tools_search::{is_visible_message, parse_args};
 use crate::util::{
     clipped, collapse_whitespace, expand_home_path, io_error_code, iso_time, js_trim, js_truthy,
-    path_belongs_to_project, resolve_real_path,
+    path_belongs_to_project, resolve_real_path, utf16_len,
 };
 
 const MAX_HANDOFF_BYTES: u64 = 32768;
+const MAX_HANDOFF_CHARS: usize = 6400;
 const RECALL_ECHO_QUERY_CHARS: usize = 1200;
 const MAX_TASK_TEXT_CHARS: usize = 50000;
 const MACHINE_FLAGS: &[&str] = &[
@@ -91,42 +95,6 @@ fn is_user_turn_message(data: &Value) -> bool {
         }
     }
     true
-}
-
-fn instant_ms_number(value: f64, fallback: i64) -> i64 {
-    if !value.is_finite() || value <= 0.0 {
-        return fallback;
-    }
-    let ms = if value > 1e11 { value } else { value * 1000.0 };
-    if ms > 0.0 && ms < 253402300799000.0 {
-        ms.round() as i64
-    } else {
-        fallback
-    }
-}
-
-fn instant_ms_value(value: &Value, fallback: i64) -> i64 {
-    match value {
-        Value::String(text) => {
-            let trimmed = js_trim(text);
-            if trimmed.is_empty() {
-                return fallback;
-            }
-            let numeric = !trimmed.is_empty()
-                && trimmed.chars().all(|ch| ch.is_ascii_digit() || ch == '.');
-            if numeric {
-                if let Ok(number) = trimmed.parse::<f64>() {
-                    return instant_ms_number(number, fallback);
-                }
-            }
-            parse_date_ms(trimmed).unwrap_or(fallback)
-        }
-        Value::Number(number) => number
-            .as_f64()
-            .map(|value| instant_ms_number(value, fallback))
-            .unwrap_or(fallback),
-        _ => fallback,
-    }
 }
 
 fn resolve_project_root(value: &str) -> Result<PathBuf, ToolError> {
@@ -211,12 +179,30 @@ fn read_handoff_note(root: &Path, warnings: &mut Vec<String>) -> Option<Value> {
     if !crate::util::is_path_inside(root, &file) {
         return None;
     }
-    if file_meta.len() > MAX_HANDOFF_BYTES {
-        push_warning(warnings, "交接单超过 32KB，已忽略。");
-        return None;
+
+    // 只打开一次文件，后续类型、大小校验与读取都基于同一句柄，避免检查后被替换。
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let text = match std::fs::read_to_string(&file) {
-        Ok(text) => js_trim(text.trim_start_matches('\u{feff}')).to_string(),
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0x0100;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    let mut handle = match options.open(&file) {
+        Ok(handle) => handle,
         Err(error) => {
             push_warning(
                 warnings,
@@ -225,19 +211,71 @@ fn read_handoff_note(root: &Path, warnings: &mut Vec<String>) -> Option<Value> {
             return None;
         }
     };
+    let meta = match handle.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            push_warning(
+                warnings,
+                format!("交接单无法读取（{}），已忽略。", io_error_code(&error)),
+            );
+            return None;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_HANDOFF_BYTES {
+        push_warning(warnings, "交接单超过 32KB，已忽略。");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Err(error) = handle
+        .by_ref()
+        .take(MAX_HANDOFF_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        push_warning(
+            warnings,
+            format!("交接单无法读取（{}），已忽略。", io_error_code(&error)),
+        );
+        return None;
+    }
+    if bytes.len() as u64 > MAX_HANDOFF_BYTES {
+        push_warning(warnings, "交接单超过 32KB，已忽略。");
+        return None;
+    }
+    let decoded = String::from_utf8_lossy(&bytes);
+    let text = js_trim(decoded.trim_start_matches('\u{feff}')).to_string();
     if text.is_empty() {
         return None;
     }
-    let saved_at = file_meta
+    let original_units = utf16_len(&text);
+    let truncated = original_units > MAX_HANDOFF_CHARS;
+    if truncated {
+        push_warning(
+            warnings,
+            format!(
+                "交接单正文超过 {MAX_HANDOFF_CHARS} 字符，handoff.text 已截断（truncated=true）；请直接查看 {} 获取完整内容。",
+                file.display()
+            ),
+        );
+    }
+    let saved_at = meta
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis() as i64)
         .and_then(iso_time);
+    let body = if truncated {
+        clipped(&text, MAX_HANDOFF_CHARS)
+    } else {
+        text
+    };
     Some(json!({
         "path": file.to_string_lossy().to_string(),
         "savedAt": saved_at.map(Value::String).unwrap_or(Value::Null),
-        "text": clipped(&text, 6400),
+        "text": body,
+        "truncated": truncated,
     }))
 }
 
@@ -266,10 +304,10 @@ fn flush_turn(
         return;
     }
     let parsed_time = match &message.time_value {
-        Some(value) => instant_ms_value(value, 0),
+        Some(value) => instant_ms_value(value).unwrap_or(0),
         None => message
             .message_time
-            .map(|ms| instant_ms_number(ms as f64, 0))
+            .and_then(|ms| instant_ms_number(ms as f64))
             .unwrap_or(0),
     };
     if parsed_time == 0 {
@@ -464,9 +502,10 @@ fn discover_project_sessions(
             continue;
         }
         let fallback_ms = row_opt_i64(row, &index, "time_updated")
-            .map(|ms| instant_ms_number(ms as f64, 0))
+            .and_then(|ms| instant_ms_number(ms as f64))
             .or_else(|| {
-                row_opt_i64(row, &index, "time_created").map(|ms| instant_ms_number(ms as f64, 0))
+                row_opt_i64(row, &index, "time_created")
+                    .and_then(|ms| instant_ms_number(ms as f64))
             })
             .unwrap_or(0);
         let (mut turns, approximate) = load_user_turns(conn, &session_id, fallback_ms)?;
@@ -785,11 +824,56 @@ mod tests {
 
     #[test]
     fn timestamp_conversion_handles_seconds_and_milliseconds() {
-        assert_eq!(instant_ms_number(1760000500.0, 0), 1760000500000);
-        assert_eq!(instant_ms_number(1760000500000.0, 0), 1760000500000);
-        assert_eq!(instant_ms_number(-1.0, 7), 7);
-        assert_eq!(instant_ms_value(&json!("1760000500"), 0), 1760000500000);
-        assert_eq!(instant_ms_value(&json!("2026-12-01T00:00:00Z"), 0), parse_date_ms("2026-12-01T00:00:00Z").unwrap());
-        assert_eq!(instant_ms_value(&json!(null), 9), 9);
+        assert_eq!(instant_ms_number(1760000500.0), Some(1760000500000));
+        assert_eq!(instant_ms_number(1760000500000.0), Some(1760000500000));
+        assert_eq!(instant_ms_number(-1.0), None);
+        assert_eq!(instant_ms_value(&json!("1760000500")), Some(1760000500000));
+        assert_eq!(
+            instant_ms_value(&json!("2026-12-01T00:00:00Z")),
+            crate::args::parse_date_ms("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(instant_ms_value(&json!(null)), None);
+    }
+
+    #[test]
+    fn handoff_note_is_read_once_and_reports_truncation() {
+        let unique = format!(
+            "zcode-handoff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let dir = root.join(".handoff");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("latest.md");
+
+        std::fs::write(&file, "# 交接单
+任务：测试
+").unwrap();
+        let mut warnings = Vec::new();
+        let small = read_handoff_note(&root, &mut warnings).expect("应读取到交接单");
+        assert_eq!(small["truncated"], false);
+        assert_eq!(small["text"], "# 交接单
+任务：测试");
+        assert!(small.get("savedAt").is_some());
+        assert!(warnings.is_empty());
+
+        let long = "a".repeat(MAX_HANDOFF_CHARS + 100);
+        std::fs::write(&file, &long).unwrap();
+        let mut warnings = Vec::new();
+        let clipped_note = read_handoff_note(&root, &mut warnings).expect("应读取到截断后的交接单");
+        assert_eq!(clipped_note["truncated"], true);
+        assert_eq!(utf16_len(clipped_note["text"].as_str().unwrap()), MAX_HANDOFF_CHARS);
+        assert!(warnings.iter().any(|warning| warning.contains("已截断")));
+
+        std::fs::write(&file, vec![b'x'; (MAX_HANDOFF_BYTES + 1) as usize]).unwrap();
+        let mut warnings = Vec::new();
+        assert!(read_handoff_note(&root, &mut warnings).is_none());
+        assert!(warnings.iter().any(|warning| warning.contains("超过 32KB")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

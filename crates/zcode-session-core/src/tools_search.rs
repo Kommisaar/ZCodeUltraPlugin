@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use zcode_mcp_core::ToolError;
 
 use crate::args::{
-    bool_arg, int_arg, normalize_regex_flags, parse_object_args, parse_time_bound,
-    search_scope_arg, split_tokens, string_arg,
+    bool_arg, instant_ms_number, instant_ms_value, int_arg, normalize_regex_flags,
+    parse_object_args, parse_time_bound, search_scope_arg, split_tokens, string_arg,
 };
 use crate::db::{
     placeholders, read_message_counts, read_task_meta, row_to_task, similar_session_hint,
@@ -288,7 +288,10 @@ pub(crate) fn is_visible_message(data: &Value) -> bool {
     if obj.get("synthetic").map(|v| v == &Value::Bool(true)).unwrap_or(false) {
         return false;
     }
-    if obj.get("visibility").and_then(Value::as_str) == Some("model-only") {
+    if matches!(
+        obj.get("visibility").and_then(Value::as_str),
+        Some("model-only") | Some("hidden")
+    ) {
         return false;
     }
     if let Some(semantics) = obj.get("semantics").and_then(Value::as_object) {
@@ -406,16 +409,31 @@ fn extract_tool_output(state: &Value) -> String {
     let Some(obj) = state.as_object() else {
         return String::new();
     };
+    let mut parts: Vec<String> = Vec::new();
     for key in ["output", "error"] {
-        match obj.get(key) {
-            Some(Value::String(text)) if !text.is_empty() => return text.clone(),
-            Some(value @ Value::Object(_)) | Some(value @ Value::Array(_)) => {
-                return serde_json::to_string(value).unwrap_or_default();
+        let Some(value) = obj.get(key) else {
+            continue;
+        };
+        match value {
+            Value::String(text) if !text.is_empty() => parts.push(text.clone()),
+            Value::Object(map) if !map.is_empty() => {
+                if let Ok(text) = serde_json::to_string(value) {
+                    parts.push(text);
+                }
+            }
+            Value::Array(items) if !items.is_empty() => {
+                if let Ok(text) = serde_json::to_string(value) {
+                    parts.push(text);
+                }
             }
             _ => {}
         }
     }
-    String::new()
+    if parts.len() == 2 && parts[0] == parts[1] {
+        parts.truncate(1);
+    }
+    parts.join("
+")
 }
 
 struct RenderOptions {
@@ -477,14 +495,10 @@ fn message_timestamp(data: &Value, fallback: Option<i64>) -> Value {
         .and_then(Value::as_object)
         .and_then(|time| time.get("created"))
         .filter(|value| !value.is_null());
-    let chosen: Option<Value> = created
-        .cloned()
-        .or_else(|| fallback.map(|ms| json!(ms)));
-    let iso = chosen
-        .as_ref()
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .and_then(|value| iso_time(value as i64));
+    let iso = created
+        .and_then(instant_ms_value)
+        .or_else(|| fallback.and_then(|ms| instant_ms_number(ms as f64)))
+        .and_then(iso_time);
     iso.map(Value::String).unwrap_or(Value::Null)
 }
 
@@ -756,14 +770,16 @@ pub fn get_session(raw: Value) -> Result<Value, ToolError> {
             max_tool_output_chars,
             max_message_chars,
         };
-        let mut rendered: Vec<Value> = Vec::new();
-        let mut used_chars: usize = 0;
-        for (offset_in_slice, row_index) in slice_indices.iter().enumerate() {
-            let row = &raw_messages[*row_index];
+        // 响应预算按消息文本与工具摘要的 UTF-16 长度估算；MCP 同时返回文本与
+        // structuredContent 会使实际报文更大，因此这里是内容预算而不是报文上限。
+        const RESPONSE_BUDGET_CHARS: usize = 100_000;
+        let render_slice_pos = |slice_pos: usize| -> (Map<String, Value>, usize) {
+            let row_index = slice_indices[slice_pos];
+            let row = &raw_messages[row_index];
             let data: Value = serde_json::from_str(row.data.as_deref().unwrap_or("null")).unwrap_or(Value::Null);
             let empty = Vec::new();
             let parts = parts_by_message.get(&row.id).unwrap_or(&empty);
-            let message = render_message(start + offset_in_slice, &row.id, &data, row.time_created, parts, &options);
+            let message = render_message(start + slice_pos, &row.id, &data, row.time_created, parts, &options);
             let mut size = message
                 .get("text")
                 .and_then(Value::as_str)
@@ -772,15 +788,67 @@ pub fn get_session(raw: Value) -> Result<Value, ToolError> {
             if let Some(tools) = message.get("tools") {
                 size += utf16_len(&serde_json::to_string(tools).unwrap_or_default());
             }
-            if !rendered.is_empty() && used_chars + size > 100_000 {
-                break;
+            (message, size)
+        };
+        let mut rendered: Vec<Value> = Vec::new();
+        let mut payload_start = start;
+        let mut used_chars: usize = 0;
+        let mut budget_truncated = false;
+        if let Some(anchor_visible) = anchor_index {
+            // 锚点优先：即使前后文超出预算，也必须保留用户指定的锚点消息，再向两侧扩展。
+            let anchor_pos = anchor_visible
+                .checked_sub(start)
+                .filter(|pos| *pos < slice_indices.len())
+                .unwrap_or(0);
+            let (anchor_message, anchor_size) = render_slice_pos(anchor_pos);
+            used_chars = anchor_size;
+            let mut selected: Vec<(usize, Map<String, Value>)> = vec![(anchor_pos, anchor_message)];
+            let mut first_pos = anchor_pos;
+            let mut last_pos = anchor_pos;
+            while first_pos > 0 {
+                let pos = first_pos - 1;
+                let (message, size) = render_slice_pos(pos);
+                if used_chars.saturating_add(size) > RESPONSE_BUDGET_CHARS {
+                    budget_truncated = true;
+                    break;
+                }
+                used_chars = used_chars.saturating_add(size);
+                first_pos = pos;
+                selected.push((pos, message));
             }
-            rendered.push(Value::Object(message));
-            used_chars += size;
+            while last_pos + 1 < slice_indices.len() {
+                let pos = last_pos + 1;
+                let (message, size) = render_slice_pos(pos);
+                if used_chars.saturating_add(size) > RESPONSE_BUDGET_CHARS {
+                    budget_truncated = true;
+                    break;
+                }
+                used_chars = used_chars.saturating_add(size);
+                last_pos = pos;
+                selected.push((pos, message));
+            }
+            selected.sort_by_key(|(pos, _)| *pos);
+            rendered = selected
+                .into_iter()
+                .map(|(_, message)| Value::Object(message))
+                .collect();
+            payload_start = start + first_pos;
+        } else {
+            for slice_pos in 0..slice_indices.len() {
+                let (message, size) = render_slice_pos(slice_pos);
+                if !rendered.is_empty()
+                    && used_chars.saturating_add(size) > RESPONSE_BUDGET_CHARS
+                {
+                    budget_truncated = true;
+                    break;
+                }
+                rendered.push(Value::Object(message));
+                used_chars = used_chars.saturating_add(size);
+            }
         }
 
         let consumed = rendered.len();
-        let has_more = start + consumed < total;
+        let has_more = payload_start + consumed < total;
         let task_row = read_task_meta(&session_id);
         let meta = build_session_meta(
             &session,
@@ -796,11 +864,14 @@ pub fn get_session(raw: Value) -> Result<Value, ToolError> {
             Value::String(if include_tools { "text-and-tools" } else { "text-only" }.to_string()),
         );
         payload.insert("total".into(), json!(total));
-        payload.insert("offset".into(), json!(start));
+        payload.insert("offset".into(), json!(payload_start));
         payload.insert("returned".into(), json!(consumed));
         payload.insert("hasMore".into(), json!(has_more));
         if has_more {
-            payload.insert("nextOffset".into(), json!(start + consumed));
+            payload.insert("nextOffset".into(), json!(payload_start + consumed));
+        }
+        if budget_truncated {
+            payload.insert("budgetTruncated".into(), Value::Bool(true));
         }
         if let Some(anchor) = anchor_index {
             payload.insert(
@@ -1472,6 +1543,7 @@ mod tests {
         assert!(!is_visible_message(&json!({"role": "system"})));
         assert!(!is_visible_message(&json!({"role": "user", "synthetic": true})));
         assert!(!is_visible_message(&json!({"role": "user", "visibility": "model-only"})));
+        assert!(!is_visible_message(&json!({"role": "user", "visibility": "hidden"})));
         assert!(!is_visible_message(&json!({"role": "user", "semantics": {"uiVisibility": "hidden"}})));
         assert!(is_visible_message(&json!({"role": "system", "semantics": {"transcriptVisibility": "visible"}})));
     }
@@ -1507,5 +1579,158 @@ mod tests {
         assert_eq!(flatten_tool_input(Some(&input)), "SSE\nsrc");
         assert!(summarize_tool_input(Some(&input)).contains("todos: 2 项"));
         assert_eq!(summarize_tool_input(Some(&json!("  a   b  "))), "a b");
+    }
+
+    #[test]
+    fn get_session_keeps_anchor_under_budget_and_hides_hidden_messages() {
+        struct EnvRestore {
+            key: &'static str,
+            old: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.old {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+        let unique = format!(
+            "zcode-session-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("cli.sqlite");
+        let tasks_path = dir.join("missing-tasks.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER, task_type TEXT, time_deleted INTEGER, last_outcome TEXT);
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT, sequence INTEGER, time_created INTEGER);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, sequence INTEGER, time_created INTEGER, data TEXT);",
+        )
+        .unwrap();
+        let now = 1_760_000_500_000i64;
+        conn.execute(
+            "INSERT INTO session VALUES ('sess_anchor', NULL, 'D:/x', 'anchor', ?, ?, NULL, NULL, NULL, 'done')",
+            rusqlite::params![now, now],
+        )
+        .unwrap();
+        for (id, data) in [("m1", json!({"role": "user"})), ("m2", json!({"role": "assistant"}))] {
+            let seq = if id == "m1" { 0 } else { 1 };
+            conn.execute(
+                "INSERT INTO message VALUES (?, 'sess_anchor', ?, ?, ?)",
+                rusqlite::params![id, data.to_string(), seq, now],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO part VALUES ('m1p', 'm1', 'sess_anchor', 0, ?, ?)",
+            rusqlite::params![now, json!({"type": "text", "text": "A".repeat(150_000)}).to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('m2p', 'm2', 'sess_anchor', 0, ?, ?)",
+            rusqlite::params![now, json!({"type": "text", "text": "anchor target"}).to_string()],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO session VALUES ('sess_hidden', NULL, 'D:/x', 'hidden', ?, ?, NULL, NULL, NULL, 'done')",
+            rusqlite::params![now, now],
+        )
+        .unwrap();
+        for (id, seq, data, text) in [
+            ("h1", 0, json!({"role": "user"}), "needle visible"),
+            ("h2", 1, json!({"role": "user", "visibility": "hidden"}), "needle hidden secret"),
+        ] {
+            conn.execute(
+                "INSERT INTO message VALUES (?, 'sess_hidden', ?, ?, ?)",
+                rusqlite::params![id, data.to_string(), seq, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO part VALUES (?, ?, 'sess_hidden', 0, ?, ?)",
+                rusqlite::params![format!("{id}p"), id, now, json!({"type": "text", "text": text}).to_string()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let old_db = std::env::var_os("ZCODE_SESSION_CONTEXT_CLI_DB");
+        let old_tasks = std::env::var_os("ZCODE_SESSION_CONTEXT_TASKS_INDEX");
+        let _restore_db = EnvRestore {
+            key: "ZCODE_SESSION_CONTEXT_CLI_DB",
+            old: old_db,
+        };
+        let _restore_tasks = EnvRestore {
+            key: "ZCODE_SESSION_CONTEXT_TASKS_INDEX",
+            old: old_tasks,
+        };
+        std::env::set_var("ZCODE_SESSION_CONTEXT_CLI_DB", &db_path);
+        std::env::set_var("ZCODE_SESSION_CONTEXT_TASKS_INDEX", &tasks_path);
+
+        let anchored = get_session(json!({
+            "session_id": "sess_anchor",
+            "message_id": "m2",
+            "context_before": 1,
+            "max_message_chars": 200000
+        }))
+        .unwrap();
+        assert_eq!(anchored["anchor"]["index"], 1);
+        assert_eq!(anchored["offset"], 1);
+        assert_eq!(anchored["budgetTruncated"], true);
+        let anchored_messages = anchored["messages"].as_array().unwrap();
+        assert_eq!(anchored_messages.len(), 1);
+        assert_eq!(anchored_messages[0]["id"], "m2");
+
+        let session = get_session(json!({"session_id": "sess_hidden"})).unwrap();
+        let ids: Vec<&str> = session["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["h1"]);
+        assert_eq!(session["session"]["textMessageCount"], 1);
+        assert_eq!(session["total"], 1);
+
+        let searched = search_messages(json!({"session_id": "sess_hidden", "query": "needle"})).unwrap();
+        assert_eq!(searched["totalMatched"], 1);
+        assert_eq!(searched["matches"][0]["messageId"], "h1");
+
+        drop(_restore_db);
+        drop(_restore_tasks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_output_merges_nonempty_output_and_error_without_empty_containers() {
+        let both = json!({"output": "stdout text", "error": "stderr text"});
+        assert_eq!(extract_tool_output(&both), "stdout text\nstderr text");
+        let empty_output = json!({"output": {}, "error": "only error"});
+        assert_eq!(extract_tool_output(&empty_output), "only error");
+        let duplicate = json!({"output": "same", "error": "same"});
+        assert_eq!(extract_tool_output(&duplicate), "same");
+        let arrays = json!({"output": ["a", 1], "error": []});
+        assert_eq!(extract_tool_output(&arrays), "[\"a\",1]");
+        assert_eq!(extract_tool_output(&json!({})), "");
+    }
+
+    #[test]
+    fn message_timestamp_accepts_milliseconds_seconds_strings_and_fallback() {
+        let created_ms = json!({"time": {"created": 1760000500000i64}});
+        assert_eq!(message_timestamp(&created_ms, Some(1)), "2025-10-09T09:01:40.000Z");
+        let created_s = json!({"time": {"created": 1760000500}});
+        assert_eq!(message_timestamp(&created_s, None), "2025-10-09T09:01:40.000Z");
+        let created_str = json!({"time": {"created": "1760000500"}});
+        assert_eq!(message_timestamp(&created_str, None), "2025-10-09T09:01:40.000Z");
+        let invalid = json!({"time": {"created": "not-a-time"}});
+        assert_eq!(message_timestamp(&invalid, Some(1760000500000)), "2025-10-09T09:01:40.000Z");
+        assert_eq!(message_timestamp(&json!({}), None), Value::Null);
     }
 }

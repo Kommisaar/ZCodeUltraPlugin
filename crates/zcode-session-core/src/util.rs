@@ -419,28 +419,69 @@ pub fn format_snippets(text: &str, windows: &[(usize, usize)]) -> Vec<String> {
         .collect()
 }
 
-fn byte_to_utf16_table(text: &str) -> Vec<(usize, usize)> {
-    let mut table = Vec::with_capacity(text.len() + 1);
-    let mut units = 0usize;
-    for (byte_index, ch) in text.char_indices() {
-        table.push((byte_index, units));
-        units += ch.len_utf16();
-    }
-    table.push((text.len(), units));
-    table
+#[derive(Clone, Copy)]
+struct LowerSegment {
+    lower_end: usize,
+    origin_start: usize,
+    origin_end: usize,
 }
 
-fn lookup_utf16(table: &[(usize, usize)], byte_index: usize) -> usize {
-    match table.binary_search_by_key(&byte_index, |(byte, _)| *byte) {
-        Ok(pos) => table[pos].1,
-        Err(pos) => {
-            if pos == 0 {
-                0
-            } else {
-                table[pos - 1].1
-            }
-        }
+/// 计算小写文本，并记录每个原字符的小写展开区间到原文 UTF-16 范围的映射。
+/// 小写转换可能扩展字符（如 İ → i + 组合点），不能直接用 lower 的偏移切原文。
+fn lower_with_origin_map(text: &str) -> (String, Vec<LowerSegment>) {
+    let canonical = text.to_lowercase();
+    let mut segments = Vec::with_capacity(text.chars().count());
+    let mut lower_byte = 0usize;
+    let mut origin_utf16 = 0usize;
+    for ch in text.chars() {
+        let lower_len: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        let origin_len = ch.len_utf16();
+        segments.push(LowerSegment {
+            lower_end: lower_byte + lower_len,
+            origin_start: origin_utf16,
+            origin_end: origin_utf16 + origin_len,
+        });
+        lower_byte += lower_len;
+        origin_utf16 += origin_len;
     }
+    if lower_byte == canonical.len() {
+        return (canonical, segments);
+    }
+    // 极少数上下文相关的大小写映射可能与逐字符长度不一致；回退到逐字符映射，
+    // 保证片段偏移始终与使用的 lower 文本一致。
+    let mut lower = String::with_capacity(text.len());
+    let mut segments = Vec::with_capacity(text.chars().count());
+    let mut origin_utf16 = 0usize;
+    for ch in text.chars() {
+        for mapped in ch.to_lowercase() {
+            lower.push(mapped);
+        }
+        let origin_len = ch.len_utf16();
+        segments.push(LowerSegment {
+            lower_end: lower.len(),
+            origin_start: origin_utf16,
+            origin_end: origin_utf16 + origin_len,
+        });
+        origin_utf16 += origin_len;
+    }
+    (lower, segments)
+}
+
+fn origin_range_for_lower_hit(
+    segments: &[LowerSegment],
+    lower_start: usize,
+    lower_end: usize,
+) -> Option<(usize, usize)> {
+    if lower_start >= lower_end {
+        return None;
+    }
+    let start_index = segments.partition_point(|seg| seg.lower_end <= lower_start);
+    let end_index = segments.partition_point(|seg| seg.lower_end < lower_end);
+    let start_seg = segments.get(start_index)?;
+    let end_seg = segments.get(end_index)?;
+    let origin_start = start_seg.origin_start;
+    let origin_end = end_seg.origin_end;
+    (origin_end > origin_start).then_some((origin_start, origin_end - origin_start))
 }
 
 /// 关键词模式的上下文片段：围绕每个词的出现位置截取（偏移与窗口均按 UTF-16 code unit 计算）。
@@ -453,8 +494,7 @@ pub fn build_snippets(
     if text.is_empty() || token_lowers.is_empty() || max_snippets == 0 {
         return Vec::new();
     }
-    let lower = text.to_lowercase();
-    let table = byte_to_utf16_table(&lower);
+    let (lower, segments) = lower_with_origin_map(text);
     let mut hits: Vec<Hit> = Vec::new();
     for token in token_lowers {
         if token.is_empty() {
@@ -467,11 +507,16 @@ pub fn build_snippets(
                 break;
             };
             let index = from + relative;
-            hits.push(Hit {
-                index: lookup_utf16(&table, index),
-                length: utf16_len(token),
-            });
-            from = index + token.len().max(1);
+            let end = index + token.len();
+            if let Some((origin_start, origin_length)) =
+                origin_range_for_lower_hit(&segments, index, end)
+            {
+                hits.push(Hit {
+                    index: origin_start,
+                    length: origin_length,
+                });
+            }
+            from = end.max(index + 1);
             found += 1;
             if from > lower.len() {
                 break;
@@ -563,6 +608,20 @@ mod tests {
         assert_eq!(regex.len(), 1);
         assert!(regex[0].starts_with('…') && regex[0].ends_with('…'));
         assert!(regex[0].contains("alpha"));
+    }
+
+    #[test]
+    fn keyword_snippets_survive_casefold_expansion() {
+        let text = format!("{} needle", "İ".repeat(140));
+        let snippets = build_snippets(&text, &["needle".to_string()], 1, 130);
+        assert_eq!(snippets.len(), 1);
+        assert!(snippets[0].contains("needle"), "snippet was {:?}", snippets);
+
+        let dotted_i = build_snippets("İ", &["i".to_string()], 1, 5);
+        assert_eq!(dotted_i, vec!["İ"]);
+
+        let greek = build_snippets("ΟΣ", &["ος".to_string()], 1, 5);
+        assert_eq!(greek, vec!["ΟΣ"]);
     }
 
     #[test]

@@ -226,6 +226,40 @@ pub fn string_array_arg(
     Ok(result)
 }
 
+/// 将数值时间戳统一为毫秒：大于 1e11 视为毫秒，否则视为秒。
+/// 阈值与召回模块共用，避免 2000-01-01（946684800000 ms）等较早毫秒时间戳被误当作秒。
+pub fn instant_ms_number(value: f64) -> Option<i64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let ms = if value > 1e11 { value } else { value * 1000.0 };
+    if ms > 0.0 && ms < 253402300799000.0 {
+        Some(ms.round() as i64)
+    } else {
+        None
+    }
+}
+
+pub fn instant_ms_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_f64().and_then(instant_ms_number),
+        Value::String(text) => {
+            let trimmed = js_trim(text);
+            if trimmed.is_empty() {
+                return None;
+            }
+            if is_numeric_string(trimmed) {
+                return trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(instant_ms_number);
+            }
+            parse_date_ms(trimmed)
+        }
+        _ => None,
+    }
+}
+
 pub fn parse_time_bound(value: Option<&Value>, name: &str) -> Result<Option<i64>, ToolError> {
     let Some(value) = value else {
         return Ok(None);
@@ -234,13 +268,8 @@ pub fn parse_time_bound(value: Option<&Value>, name: &str) -> Result<Option<i64>
         return Ok(None);
     }
     if let Some(number) = value.as_f64() {
-
-        if number.is_finite() {
-            return Ok(Some(if number < 1e12 {
-                (number * 1000.0).round() as i64
-            } else {
-                number.round() as i64
-            }));
+        if let Some(ms) = instant_ms_number(number) {
+            return Ok(Some(ms));
         }
     }
     if let Value::String(text) = value {
@@ -250,9 +279,13 @@ pub fn parse_time_bound(value: Option<&Value>, name: &str) -> Result<Option<i64>
         }
         if is_numeric_string(trimmed) {
             if let Ok(number) = trimmed.parse::<f64>() {
-                return parse_time_bound(Some(&Value::Number(
-                    serde_json::Number::from_f64(number).unwrap_or_else(|| 0.into()),
-                )), name);
+                if let Some(ms) = instant_ms_number(number) {
+                    return Ok(Some(ms));
+                }
+                return Err(ToolError::new(format!(
+                    "参数 {name} 需要 ISO 8601 时间字符串或毫秒时间戳，收到：{}",
+                    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+                )));
             }
         }
         if let Some(ms) = parse_date_ms(trimmed) {
@@ -432,6 +465,11 @@ mod tests {
         assert_eq!(parse_time_bound(Some(&json!("1760000500")), "updated_after").unwrap(), Some(1760000500000));
         assert_eq!(parse_time_bound(Some(&json!("1760000500000")), "updated_after").unwrap(), Some(1760000500000));
         assert_eq!(parse_time_bound(Some(&json!(1760000500)), "updated_after").unwrap(), Some(1760000500000));
+        // 2000-01-01T00:00:00Z 的毫秒时间戳小于 1e12，不能被误判为秒
+        assert_eq!(parse_time_bound(Some(&json!("946684800000")), "updated_after").unwrap(), Some(946684800000));
+        assert_eq!(parse_time_bound(Some(&json!(946684800000i64)), "updated_after").unwrap(), Some(946684800000));
+        assert_eq!(parse_time_bound(Some(&json!("946684800")), "updated_after").unwrap(), Some(946684800000));
+        assert_eq!(instant_ms_value(&json!("2026-12-01T00:00:00Z")).unwrap(), parse_date_ms("2026-12-01T00:00:00Z").unwrap());
         let iso = parse_date_ms("2026-12-01T00:00:00Z").unwrap();
         assert_eq!(parse_time_bound(Some(&json!("2026-12-01T00:00:00Z")), "updated_after").unwrap(), Some(iso));
         assert_eq!(parse_time_bound(Some(&json!("")), "updated_after").unwrap(), None);

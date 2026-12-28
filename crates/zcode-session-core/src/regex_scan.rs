@@ -17,6 +17,142 @@ const DEFAULT_REGEX_TIMEOUT_MS: u64 = 10000;
 const DEFAULT_REGEX_MEMORY_MB: u64 = 512;
 const WORKER_FLAG: &str = "--regex-worker";
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(25);
+const WORKER_WATCHDOG_GRACE_MS: u64 = 2000;
+
+#[cfg(windows)]
+mod worker_job {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    type Handle = *mut c_void;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: u32,
+            info: *mut c_void,
+            info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    /// 父进程持有的 Job Object：父进程（即使被强杀）退出时句柄关闭，
+    /// 由 Windows 终止其中的正则工作进程，避免留下灾难性回溯的孤儿进程。
+    pub struct WorkerJob {
+        handle: Handle,
+    }
+
+    impl WorkerJob {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(null_mut(), null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &mut info as *mut _ as *mut c_void,
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+
+        pub fn assign(&self, child: &Child) -> bool {
+            unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as Handle) != 0 }
+        }
+    }
+
+    impl Drop for WorkerJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use worker_job::WorkerJob;
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+struct WorkerJob;
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+impl WorkerJob {
+    fn new() -> Option<Self> {
+        None
+    }
+
+    fn assign(&self, _child: &Child) -> bool {
+        false
+    }
+}
+
+/// 子进程自身也设置看门狗：正常由父进程超时/内存监控终止；
+/// 若父进程被强杀且平台清理机制未生效，工作进程也会在超时宽限后自行退出。
+fn start_worker_watchdog() {
+    let exit_after = regex_timeout_ms().saturating_add(WORKER_WATCHDOG_GRACE_MS);
+    let _ = thread::Builder::new()
+        .name("regex-watchdog".to_string())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(exit_after));
+            eprintln!(
+                "[zcode-session-context] 正则工作进程超过 {exit_after} ms 未收到父进程终止信号，自行退出。"
+            );
+            std::process::exit(124);
+        });
+}
 
 pub fn regex_timeout_ms() -> u64 {
     match std::env::var("ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS") {
@@ -185,6 +321,19 @@ pub struct UnitScanResult {
     pub capped: bool,
 }
 
+/// 零宽匹配后推进到下一个搜索起点：与 JavaScript 全局匹配一致，
+/// u/v 模式跳过完整代理对，非 u/v 模式按单个 UTF-16 code unit 推进。
+fn advance_after_zero_length(text_units: &[u16], position: usize, unicode: bool) -> usize {
+    if unicode && position + 1 < text_units.len() {
+        let high = text_units[position];
+        let low = text_units[position + 1];
+        if (0xD800..=0xDBFF).contains(&high) && (0xDC00..=0xDFFF).contains(&low) {
+            return position + 2;
+        }
+    }
+    position + 1
+}
+
 fn scan_units(source: &str, flags: &str, units: &[Value], max_matches: usize) -> Result<Value, ToolError> {
     let unicode = unicode_mode(flags);
     let regex = compile_regex(source, flags)
@@ -209,13 +358,19 @@ fn scan_units(source: &str, flags: &str, units: &[Value], max_matches: usize) ->
             let (start, end) = (range.start, range.end);
             matches.push(json!({ "index": start, "length": end - start }));
             if matches.len() >= max_matches {
-                let probe_start = if start == end && start < text_units.len() {
-                    end + 1
+                let probe_start = if start == end {
+                    if start >= text_units.len() {
+                        None
+                    } else {
+                        Some(advance_after_zero_length(&text_units, start, unicode))
+                    }
                 } else {
-                    end
+                    Some(end)
                 };
-                if probe_start <= text_units.len() {
-                    capped = find_range(&regex, &text_units, probe_start, unicode).is_some();
+                if let Some(probe_start) = probe_start {
+                    if probe_start <= text_units.len() {
+                        capped = find_range(&regex, &text_units, probe_start, unicode).is_some();
+                    }
                 }
                 break;
             }
@@ -223,7 +378,7 @@ fn scan_units(source: &str, flags: &str, units: &[Value], max_matches: usize) ->
                 if start >= text_units.len() {
                     break;
                 }
-                next_start = end + 1;
+                next_start = advance_after_zero_length(&text_units, start, unicode);
             } else {
                 next_start = end;
             }
@@ -241,6 +396,7 @@ fn scan_units(source: &str, flags: &str, units: &[Value], max_matches: usize) ->
 
 /// 子进程入口：从 stdin 读取一个 JSON 扫描任务并写出结果 JSON。
 pub fn run_regex_worker() -> i32 {
+    start_worker_watchdog();
     let mut input = String::new();
     if let Err(error) = std::io::stdin().read_to_string(&mut input) {
         let _ = writeln!(
@@ -320,6 +476,7 @@ pub fn run_regex_scan(
     };
     let exe = std::env::current_exe()
         .map_err(|error| ToolError::new(format!("无法启动正则检索工作进程：{error}")))?;
+    let job = WorkerJob::new();
     let mut child = Command::new(exe)
         .arg(WORKER_FLAG)
         .stdin(Stdio::piped())
@@ -327,6 +484,13 @@ pub fn run_regex_scan(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| ToolError::new(format!("无法启动正则检索工作进程：{error}")))?;
+    if let Some(job) = &job {
+        if !job.assign(&child) {
+            eprintln!(
+                "[zcode-session-context] 警告：无法将正则工作进程加入 Job Object，父进程异常退出时将依赖工作进程看门狗。"
+            );
+        }
+    }
 
     let mut stdin = child
         .stdin
@@ -503,6 +667,41 @@ mod tests {
 
         let exact = scan("x", "", &"x".repeat(200), 200);
         assert_eq!(exact["results"][0]["capped"], false);
+
+        // 零宽匹配在精确达到上限且已位于文本末尾时，不应误报 capped
+        let trailing_zero = scan("x?", "", &"x".repeat(199), 200);
+        let trailing = &trailing_zero["results"][0];
+        assert_eq!(trailing["matches"].as_array().unwrap().len(), 200);
+        assert_eq!(trailing["capped"], false);
+    }
+
+    #[test]
+    fn unicode_zero_length_matches_do_not_split_surrogate_pairs() {
+        let unicode = scan("x?", "u", "😀", 200);
+        let matches = unicode["results"][0]["matches"].as_array().unwrap();
+        let positions: Vec<u64> = matches
+            .iter()
+            .map(|item| item["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(positions, vec![0, 2]);
+
+        let non_unicode = scan("x?", "", "😀", 200);
+        let matches = non_unicode["results"][0]["matches"].as_array().unwrap();
+        let positions: Vec<u64> = matches
+            .iter()
+            .map(|item| item["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(positions, vec![0, 1, 2]);
+
+        let many = "😀".repeat(250);
+        let unicode_many = scan("x?", "u", &many, 200);
+        let result = &unicode_many["results"][0];
+        let matches = result["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 200);
+        assert!(matches
+            .iter()
+            .all(|item| item["index"].as_u64().unwrap() % 2 == 0));
+        assert_eq!(result["capped"], true);
     }
 
     #[test]
