@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 use zcode_mcp_core::ToolError;
 
-use crate::util::{resolve_cli_db_path, resolve_tasks_index_path};
+use crate::infra::paths::{resolve_cli_db_path, resolve_tasks_index_path};
 
 pub const TASKS_INDEX_ENV: &str = "ZCODE_SESSION_CONTEXT_TASKS_INDEX";
 pub const CLI_DB_ENV: &str = "ZCODE_SESSION_CONTEXT_CLI_DB";
@@ -252,7 +252,7 @@ pub fn read_task_titles(task_ids: &[String]) -> HashMap<String, String> {
             let id: String = row.get(0)?;
             let title: Option<String> = row.get(1)?;
             let title = title.unwrap_or_default();
-            let trimmed = crate::util::js_trim(&title).to_string();
+            let trimmed = crate::infra::text::js_trim(&title).to_string();
             if !trimmed.is_empty() && !titles.contains_key(&id) {
                 titles.insert(id, trimmed);
             }
@@ -267,7 +267,7 @@ pub fn read_task_titles(task_ids: &[String]) -> HashMap<String, String> {
 
 pub fn similar_session_hint(conn: &Connection, session_id: &str) -> String {
     let query = (|| -> Result<Option<String>, rusqlite::Error> {
-        let pattern = format!("{}%", crate::util::escape_like(session_id));
+        let pattern = format!("{}%", crate::infra::text::escape_like(session_id));
         let mut stmt = conn.prepare(
             "SELECT id FROM session WHERE id LIKE ? ESCAPE '\\' ORDER BY time_updated DESC LIMIT 5",
         )?;

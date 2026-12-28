@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use zcode_mcp_core::ToolError;
 
-use crate::util::{js_trim, take_utf16, utf16_len};
+use crate::infra::text::{js_trim, take_utf16, utf16_len};
 
 pub fn describe_value(value: Option<&Value>) -> String {
     match value {
@@ -453,6 +453,10 @@ pub fn search_scope_arg(value: Option<&Value>) -> Result<String, ToolError> {
             describe_value(Some(other))
         ))),
     }
+}
+
+pub fn parse_args(raw: Value, allowed: &[&str]) -> Result<Map<String, Value>, ToolError> {
+    parse_object_args(Some(&raw), allowed)
 }
 
 #[cfg(test)]

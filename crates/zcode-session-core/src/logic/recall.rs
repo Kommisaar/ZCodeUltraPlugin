@@ -5,7 +5,7 @@ use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
-use crate::util::{clipped, js_is_whitespace, js_trim, utf16_len, utf16_slice};
+use crate::infra::text::{clipped, js_is_whitespace, js_trim, utf16_len, utf16_slice};
 
 const WRAPPER_TAGS: &[&str] = &[
     "system-reminder",

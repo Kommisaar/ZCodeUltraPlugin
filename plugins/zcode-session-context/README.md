@@ -21,8 +21,8 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 |---|---|
 | `crates/zcode-mcp-core` | 通用 MCP stdio 服务骨架（JSON-RPC 2.0、工具分发、协议错误与 panic 捕获） |
 | `crates/zcode-session-core` | ZCode 会话检索与任务续接核心（SQLite 只读访问、6 个工具、BM25 召回、正则子进程） |
-| `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时 |
-| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、预编译二进制 |
+| `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时；上下文提醒 hook 以内部参数 `--context-guard` 运行 |
+| `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、`hooks/hooks.json`（上下文提醒 hook，复用同一预编译二进制 `--context-guard`）、预编译二进制 |
 | `plugins/marketplace.json` | 本地测试市场目录 |
 | `marketplace.json`（仓库根） | 远程市场清单：插件条目使用 GitHub Release 的 zip 源 |
 | `.github/workflows/ci.yml` | CI：`push` 到 `main` 或 PR 时在 `windows-latest` 运行测试与 release 构建 |
@@ -31,6 +31,17 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 | `scripts/build-plugin-bins.sh` | Bash 构建脚本（Git Bash / WSL / Linux / macOS）：同样构建并复制二进制 |
 | `scripts/package-plugin.ps1` | 将插件目录打包为 `dist/zcode-session-context.zip` 并生成 SHA-256 校验文件 |
 | `scripts/update-marketplace-release.ps1` | 按 Release 版本与 SHA-256 更新根 `marketplace.json` |
+
+`crates/zcode-session-core/src/` 按「入口 → 工具 → 纯逻辑 → 基础层」分层，采用 Rust 2018+ 模块风格（`foo.rs` + `foo/`，不使用 `mod.rs`）：
+
+```text
+src/
+├── lib.rs
+├── entry.rs / entry/          # 子命令入口：context_guard（--context-guard）、regex_worker（--regex-worker）
+├── mcp.rs / mcp/              # MCP 工具层：defs（schema/文案）、registry（绑定）、session_query、session_read、recall_tool、common、visibility
+├── logic.rs / logic/          # 纯逻辑（不碰 I/O）：recall、regex_scan、guard/{thresholds,state,message}
+└── infra.rs / infra/          # 基础设施：args、db、guard_io、paths、regex_process、text、time
+```
 
 构建与更新插件二进制（仅开发/发布时需要 Rust 工具链，不再依赖 Node.js；当前环境为 Rust 1.89 MSVC）：
 
@@ -108,7 +119,7 @@ cargo test --workspace
 插件通过 `skills/task-handoff/SKILL.md` 内置 `task-handoff` 技能（在 `plugin.json` 中以 `"skills": "./skills"` 声明），用于：
 
 - **新会话接手**：用户说“继续上次的工作”“恢复中断的任务”“按之前改过的需求接着做”“resume the previous session”等时，指导 agent 调用 `recall_task_context` 召回项目历史中的用户原话与变更/撤回候选，用 `get_session`/`search_messages` 回查原话，再用宿主工具核实 Git 状态、文件与测试后继续未完成的工作。
-- **计划换会话**：仅在用户要求保存或准备交接时，由 agent 使用宿主文件工具按 `task / decision / state / check` 四字段写入项目根目录 `.handoff/latest.md`（不通过插件写入；不写入密钥、个人信息或完整日志，不自动提交）。
+- **计划换会话**：用户要求保存或准备交接时，或在收到上下文用量提醒 hook 注入的 85%/90% 提醒时，由 agent 使用宿主文件工具按 `task / decision / state / check` 四字段写入项目根目录 `.handoff/latest.md`（不通过插件写入；不写入密钥、个人信息或完整日志，不自动提交）。
 
 工具本身只提供证据，不判断哪条要求最终有效；具体核实纪律与边界见该 `SKILL.md`。
 
@@ -123,6 +134,17 @@ cargo test --workspace
 
 两个命令都接受可选的补充说明参数；无需用参数表达“恢复还是保存”。
 
+### 上下文用量提醒 hook
+
+插件声明 `hooks/hooks.json`（`plugin.json` 的 `"hooks"` 字段），在 `UserPromptSubmit` 与 `PostToolUse` 事件以 `type: "process"` 运行同一预编译二进制的内部子命令 `bin/win32-x64/zcode-session-context.exe --context-guard`（无需 Node.js；`--context-guard` 在入口处早退，不初始化 MCP 服务）。它只读会话库与配置，不修改会话数据，也不改动宿主程序：
+
+- **阈值**：复刻 ZCode 宿主的自动压缩公式——`outputReserve = min(maxOutputTokens ?? 32000, max(21000, floor(contextWindow * 0.08)))`，`T_auto = max(0, (contextWindow ?? 200000) - outputReserve - 13000)`。对 `contextWindow=500000`、默认 `maxOutputTokens=32000` 的模型，`T_auto=455000`。
+- **触发**：`used`（会话库最新 assistant 消息的 `tokens.input + tokens.output`）≥ `0.85 × T_auto` 时通过 `hookSpecificOutput.additionalContext` 注入 `[zcode-session-context]` 提醒，让 agent 按 `task-handoff` 把交接单写入 `.handoff/latest.md`；已达 `0.90 × T_auto` 且未检测到 `.handoff/latest.md` 内容变化（FNV-1a 64-bit 指纹）时再发一次 90% 兜底提醒（若首次跨过 0.85 时已 ≥ 0.90，则直接发 90% 提醒、不连发两条）；`used < 0.80 × T_auto`（如压缩/清上下文后）重置本次提醒状态。
+- **数据来源**：`contextWindow` 取自 `~/.zcode/v2/provider_config.json` 的 `modelConfigRules.providerModelRules`（找不到时回退默认 200000）；`used` 取自 `~/.zcode/cli/db/db.sqlite` 的 `message` 表。
+- **状态文件**：按 `session_id` 存于 `%TEMP%/zcode-session-context/guard/<session_id>.json`（记录 85%/90% 提醒时间与 `.handoff/latest.md` 的基线指纹）。
+- **调试**：设置 `ZCODE_CONTEXT_GUARD_DEBUG=1` 时，会把读取到的 `used`、阈值与判定结果以 JSON 写到 stderr。
+- Hook 首次运行可能需要在 ZCode 的“设置 → Hooks”中信任/启用；出错时静默 `exit 0`，不阻塞对话或工具调用。
+
 ## 错误与诊断
 
 - 参数错误、会话/消息不存在、项目目录不存在或不是绝对路径、非法正则、正则超时或内存占用超限、数据文件缺失/锁定/损坏等，均以工具错误（`isError: true`）返回中文说明与处理建议；参数错误会回显收到的值并列出支持的参数名。
@@ -134,7 +156,7 @@ cargo test --workspace
 
 ## 配置
 
-`.mcp.json` 声明 stdio 服务：`command` 通过 `${CLAUDE_PLUGIN_ROOT}` 定位内置二进制 `bin/win32-x64/zcode-session-context.exe`，无需 Node.js 或额外配置。安装后在“设置 → 插件”中可启用/禁用。
+`.mcp.json` 声明 stdio 服务：`command` 通过 `${CLAUDE_PLUGIN_ROOT}` 定位内置二进制 `bin/win32-x64/zcode-session-context.exe`，无需 Node.js 或额外配置。安装后在“设置 → 插件”中可启用/禁用。上下文用量提醒 hook 与 MCP 服务共用同一预编译二进制（`--context-guard` 子命令），同样无需 Node.js；不需要该提醒时可在“设置 → Hooks”中禁用或移除 `hooks/hooks.json` 声明。
 
 相关环境变量（均可选）：
 
@@ -145,3 +167,4 @@ cargo test --workspace
 | `ZCODE_SESSION_CONTEXT_REGEX_TIMEOUT_MS` | 正则扫描超时毫秒数，默认 10000，最小 50 |
 | `ZCODE_SESSION_CONTEXT_REGEX_MEMORY_MB` | 正则工作子进程内存上限（MB），默认 512；`0` 表示关闭该限制 |
 | `ZCODE_SESSION_ID` | 当前会话 ID；仅当插件 MCP 服务进程能继承该变量时（如直接运行时）`recall_task_context` 自动排除该会话。ZCode 插件宿主不注入该变量，请在宿主 Bash 中读取后通过 `exclude_session_id` 显式排除 |
+| `ZCODE_CONTEXT_GUARD_DEBUG` | 设为 `1` 时，上下文用量提醒 hook（`--context-guard`）将读取的用量、阈值与判定结果以 JSON 打印到 stderr |

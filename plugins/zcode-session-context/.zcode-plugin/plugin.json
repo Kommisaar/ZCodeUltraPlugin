@@ -7,5 +7,6 @@
   },
   "mcpServers": "./.mcp.json",
   "skills": "./skills",
-  "commands": "./commands"
+  "commands": "./commands",
+  "hooks": "./hooks/hooks.json"
 }

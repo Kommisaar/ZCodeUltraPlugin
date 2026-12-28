@@ -1,18 +1,18 @@
 //! ZCode 历史会话检索与任务续接核心逻辑。
+//!
+//! 分层：`entry`（子命令入口）→ `mcp`（MCP 工具）→ `logic`（纯逻辑）→ `infra`（I/O 基础）。
 
-mod args;
-mod db;
-mod defs;
-mod recall;
-mod regex_scan;
-mod tools_recall;
-mod tools_search;
-mod util;
+mod entry;
+mod infra;
+mod logic;
+mod mcp;
 
 pub use zcode_mcp_core::{Tool, ToolError};
 
-pub use defs::{tool_defs, SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION};
-pub use regex_scan::run_regex_worker;
+pub use entry::context_guard::run_context_guard;
+pub use entry::regex_worker::run_regex_worker;
+pub use mcp::defs::{SERVER_INSTRUCTIONS, SERVER_NAME, SERVER_VERSION};
+pub use mcp::registry::tool_defs;
 
 pub fn server_name() -> &'static str {
     SERVER_NAME

@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
+            "args": ["--context-guard"],
+            "timeoutMs": 10000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
+            "args": ["--context-guard"],
+            "timeoutMs": 10000
+          }
+        ]
+      }
+    ]
+  }
+}

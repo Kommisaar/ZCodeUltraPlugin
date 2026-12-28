@@ -8,19 +8,21 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zcode_mcp_core::ToolError;
 
-use crate::args::{
-    bool_arg, instant_ms_number, instant_ms_value, int_arg, string_arg, string_array_arg,
+use crate::infra::args::{
+    bool_arg, instant_ms_number, instant_ms_value, int_arg, parse_args, string_arg,
+    string_array_arg,
 };
-use crate::db::{read_task_titles, with_cli_db, QueryError};
-use crate::recall::{
+use crate::infra::db::{read_task_titles, with_cli_db, QueryError};
+use crate::infra::paths::{
+    expand_home_path, io_error_code, path_belongs_to_project, resolve_real_path,
+};
+use crate::infra::text::{clipped, collapse_whitespace, js_trim, js_truthy, utf16_len};
+use crate::infra::time::iso_time;
+use crate::logic::recall::{
     choose_by_task, clean_user_text, is_confirmation_text, is_vague_text,
     recall_from_sessions, RecallOutcome, RecallQuote, RecallSession, RecallTurn,
 };
-use crate::tools_search::{is_visible_message, parse_args};
-use crate::util::{
-    clipped, collapse_whitespace, expand_home_path, io_error_code, iso_time, js_trim, js_truthy,
-    path_belongs_to_project, resolve_real_path, utf16_len,
-};
+use crate::mcp::visibility::is_visible_message;
 
 const MAX_HANDOFF_BYTES: u64 = 32768;
 const MAX_HANDOFF_CHARS: usize = 6400;
@@ -176,7 +178,7 @@ fn read_handoff_note(root: &Path, warnings: &mut Vec<String>) -> Option<Value> {
     if file_meta.file_type().is_symlink() || !file_meta.is_file() {
         return None;
     }
-    if !crate::util::is_path_inside(root, &file) {
+    if !crate::infra::paths::is_path_inside(root, &file) {
         return None;
     }
 
@@ -830,7 +832,7 @@ mod tests {
         assert_eq!(instant_ms_value(&json!("1760000500")), Some(1760000500000));
         assert_eq!(
             instant_ms_value(&json!("2026-12-01T00:00:00Z")),
-            crate::args::parse_date_ms("2026-12-01T00:00:00Z")
+            crate::infra::args::parse_date_ms("2026-12-01T00:00:00Z")
         );
         assert_eq!(instant_ms_value(&json!(null)), None);
     }
