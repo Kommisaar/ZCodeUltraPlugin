@@ -47,7 +47,7 @@ jobs:
           if ($cargo -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($version) + '"')) {
             throw "Cargo.toml workspace version does not match $version"
           }
-          $defs = Get-Content -Raw -LiteralPath "crates/zcode-session-core/src/defs.rs"
+          $defs = Get-Content -Raw -LiteralPath "crates/zcode-session-core/src/mcp/defs.rs"
           if ($defs -notmatch ('SERVER_VERSION:\s*&str\s*=\s*"' + [regex]::Escape($version) + '"')) {
             throw "SERVER_VERSION does not match $version"
           }
