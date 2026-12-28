@@ -1,0 +1,123 @@
+name: Release Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p zcode-session-context --locked
+
+      - name: Validate release metadata
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG_NAME
+          $plugin = Get-Content -Raw -LiteralPath "plugins/zcode-session-context/.zcode-plugin/plugin.json" | ConvertFrom-Json
+          $version = [string]$plugin.version
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match plugin.json version $version"
+          }
+
+          $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
+          if ($cargo -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($version) + '"')) {
+            throw "Cargo.toml workspace version does not match $version"
+          }
+          $defs = Get-Content -Raw -LiteralPath "crates/zcode-session-core/src/defs.rs"
+          if ($defs -notmatch ('SERVER_VERSION:\s*&str\s*=\s*"' + [regex]::Escape($version) + '"')) {
+            throw "SERVER_VERSION does not match $version"
+          }
+
+          & git fetch origin "+refs/heads/main:refs/remotes/origin/main"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to fetch origin/main" }
+          & git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Tag $tag is not reachable from origin/main" }
+          $mainLines = & git show "origin/main:plugins/zcode-session-context/.zcode-plugin/plugin.json"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to read plugin.json from origin/main" }
+          $mainPlugin = ($mainLines -join "`n") | ConvertFrom-Json
+          if ([string]$mainPlugin.version -ne $version) {
+            throw "origin/main plugin version $($mainPlugin.version) does not match release version $version"
+          }
+
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package plugin zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & ./scripts/package-plugin.ps1 -BinaryPath "target/release/zcode-session-context.exe"
+          if (-not $?) { throw "Failed to package plugin zip" }
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:RELEASE_TAG
+          $zipPath = "dist/zcode-session-context.zip"
+          $shaPath = "$zipPath.sha256"
+          & gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            & gh release create $tag --repo $repo --verify-tag --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }
+          & gh release upload $tag $zipPath $shaPath --repo $repo --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+
+      - name: Update root marketplace manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $shaLine = Get-Content -Raw -LiteralPath "dist/zcode-session-context.zip.sha256"
+          $sha = (($shaLine.Trim() -split "\s+")[0]).ToLowerInvariant()
+          & git fetch origin "+refs/heads/main:refs/remotes/origin/main"
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed with exit code $LASTEXITCODE" }
+          & git checkout -B main origin/main
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed with exit code $LASTEXITCODE" }
+          $mainVersion = [string]((Get-Content -Raw -LiteralPath "plugins/zcode-session-context/.zcode-plugin/plugin.json" | ConvertFrom-Json).version)
+          if ($mainVersion -ne $env:RELEASE_VERSION) {
+            throw "origin/main version changed during release: expected $env:RELEASE_VERSION, got $mainVersion"
+          }
+          & ./scripts/update-marketplace-release.ps1 -Version $env:RELEASE_VERSION -Tag $env:RELEASE_TAG -Sha256 $sha -Repository $env:GITHUB_REPOSITORY
+          if (-not $?) { throw "Failed to update marketplace.json" }
+          & git add marketplace.json
+          if ($LASTEXITCODE -ne 0) { throw "git add failed with exit code $LASTEXITCODE" }
+          & git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "marketplace.json is already up to date"
+            exit 0
+          }
+          if ($LASTEXITCODE -ne 1) { throw "git diff failed with exit code $LASTEXITCODE" }
+          & git config user.name "github-actions[bot]"
+          & git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          & git commit -m "chore(release): publish $env:RELEASE_TAG marketplace entry"
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed with exit code $LASTEXITCODE" }
+          & git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw "git push failed with exit code $LASTEXITCODE" }

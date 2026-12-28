@@ -24,8 +24,13 @@ ZCode 历史会话检索与任务续接插件：通过 MCP（stdio）向 agent �
 | `crates/zcode-session-context` | 插件入口二进制；正则扫描时以内部参数 `--regex-worker` 启动子进程隔离超时 |
 | `plugins/zcode-session-context` | ZCode 插件清单、`.mcp.json`、`skills/task-handoff`、`commands/task-handoff`、预编译二进制 |
 | `plugins/marketplace.json` | 本地测试市场目录 |
+| `marketplace.json`（仓库根） | 远程市场清单：插件条目使用 GitHub Release 的 zip 源 |
+| `.github/workflows/ci.yml` | CI：`push` 到 `main` 或 PR 时在 `windows-latest` 运行测试与 release 构建 |
+| `.github/workflows/release.yml` | GitHub Actions 发布流程：测试、release 构建、打包上传 Release、更新根清单 |
 | `scripts/build-plugin-bins.ps1` | PowerShell 构建脚本：构建 release 二进制并复制到 `bin/<platform>-<arch>/` |
 | `scripts/build-plugin-bins.sh` | Bash 构建脚本（Git Bash / WSL / Linux / macOS）：同样构建并复制二进制 |
+| `scripts/package-plugin.ps1` | 将插件目录打包为 `dist/zcode-session-context.zip` 并生成 SHA-256 校验文件 |
+| `scripts/update-marketplace-release.ps1` | 按 Release 版本与 SHA-256 更新根 `marketplace.json` |
 
 构建与更新插件二进制（仅开发/发布时需要 Rust 工具链，不再依赖 Node.js；当前环境为 Rust 1.89 MSVC）：
 
@@ -51,6 +56,19 @@ cargo test --workspace
 ```
 
 当前 `.mcp.json` 按 `win32-x64` 配置；其他平台构建后需同步调整入口路径。
+
+## 远程发布（GitHub Release）
+
+仓库根的 [`marketplace.json`](../../marketplace.json) 是远程市场清单，插件条目使用 `source.type = "zip"` 指向 GitHub Release 资产 `zcode-session-context.zip`，并用 `sha256` 校验下载内容。
+
+推送版本标签（例如 `v0.6.3`）会触发 [`.github/workflows/release.yml`](../../.github/workflows/release.yml)：
+
+1. 在 `windows-latest` 上运行 `cargo test --workspace --locked` 与 `cargo build --release -p zcode-session-context --locked`。
+2. 将整个 `plugins/zcode-session-context` 目录和本次构建的二进制打包为 `dist/zcode-session-context.zip`，同时生成 `.sha256`。
+3. 创建（或复用）同名 GitHub Release，并上传 zip 与校验文件。
+4. 把实际版本、tag 和 SHA-256 写回根 `marketplace.json`，再提交并推送到 `main`。
+
+标签必须与 `.zcode-plugin/plugin.json` 的 `version`、`Cargo.toml` 的 workspace `version` 以及 `SERVER_VERSION` 一致，且对应提交需位于 `main` 历史中。首次发布前根清单中的 `sha256` 为全 0 占位值，成功运行发布工作流后会被替换为真实值。远程订阅要求仓库和 Release 资产可被 ZCode 无认证访问（即公开仓库）。
 
 ## MCP 工具
 
