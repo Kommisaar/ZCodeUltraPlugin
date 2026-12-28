@@ -7,7 +7,7 @@
         "source": "url",
         "type": "zip",
         "url": "https://github.com/Kommisaar/ZCodeUltraPlugin/releases/download/v0.6.3/zcode-session-context.zip",
-        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256": "315db91887e7498e19d25fc7d0e2e54244c7f45bd32d566cd0a50bb2dd6d6f15",
         "stripRoot": true
       },
       "version": "0.6.3",
