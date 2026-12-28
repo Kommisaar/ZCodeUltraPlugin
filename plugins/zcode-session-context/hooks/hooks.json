@@ -7,7 +7,8 @@
             "type": "process",
             "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
             "args": ["--context-guard"],
-            "timeoutMs": 10000
+            "timeoutMs": 10000,
+            "statusMessage": "上下文用量提醒"
           }
         ]
       }
@@ -19,7 +20,8 @@
             "type": "process",
             "command": "${CLAUDE_PLUGIN_ROOT}/bin/win32-x64/zcode-session-context.exe",
             "args": ["--context-guard"],
-            "timeoutMs": 10000
+            "timeoutMs": 10000,
+            "statusMessage": "上下文用量提醒"
           }
         ]
       }
