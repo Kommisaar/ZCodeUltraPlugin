@@ -138,7 +138,7 @@ cargo test --workspace
 
 ### 上下文用量提醒 hook
 
-插件声明 `hooks/hooks.json`（`plugin.json` 的 `"hooks"` 字段），在 `UserPromptSubmit` 与 `PostToolUse` 事件以 `type: "process"` 运行同一预编译二进制的内部子命令 `bin/win32-x64/zcode-session-context.exe --context-guard`（无需 Node.js；`--context-guard` 在入口处早退，不初始化 MCP 服务）。它只读会话库与配置，不修改会话数据，也不改动宿主程序：
+插件通过约定路径 `hooks/hooks.json` 自动发现 hook，在 `UserPromptSubmit` 与 `PostToolUse` 事件以 `type: "process"` 运行同一预编译二进制的内部子命令 `bin/win32-x64/zcode-session-context.exe --context-guard`（无需 Node.js；`--context-guard` 在入口处早退，不初始化 MCP 服务）。不要在 `plugin.json` 中再声明相同的 `"hooks": "./hooks/hooks.json"`，否则 ZCode 会将其判为重复文件并报 `Duplicate plugin hooks file ignored`。它只读会话库与配置，不修改会话数据，也不改动宿主程序：
 
 - **阈值**：复刻 ZCode 宿主的自动压缩公式——`outputReserve = min(maxOutputTokens ?? 32000, max(21000, floor(contextWindow * 0.08)))`，`T_auto = max(0, (contextWindow ?? 200000) - outputReserve - 13000)`。对 `contextWindow=500000`、默认 `maxOutputTokens=32000` 的模型，`T_auto=455000`。
 - **触发**：`used`（会话库最新 assistant 消息的 `tokens.input + tokens.output`）≥ `0.85 × T_auto` 时通过 `hookSpecificOutput.additionalContext` 注入 `[zcode-session-context]` 提醒，让 agent 按 `task-handoff` 把交接单写入 `.handoff/latest.md`；已达 `0.90 × T_auto` 且未检测到 `.handoff/latest.md` 内容变化（FNV-1a 64-bit 指纹）时再发一次 90% 兜底提醒（若首次跨过 0.85 时已 ≥ 0.90，则直接发 90% 提醒、不连发两条）；`used < 0.80 × T_auto`（如压缩/清上下文后）重置本次提醒状态。
