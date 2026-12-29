@@ -6,7 +6,7 @@ use zcode_mcp_core::Tool;
 use crate::mcp::defs::*;
 use crate::mcp::recall_tool::recall_task_context;
 use crate::mcp::session_query::{list_sessions, list_workspaces, search_sessions};
-use crate::mcp::session_read::{get_session, search_messages};
+use crate::mcp::session_read::{get_message, get_session, search_messages};
 
 pub fn tool_defs() -> Vec<Tool> {
     vec![
@@ -152,12 +152,31 @@ pub fn tool_defs() -> Vec<Tool> {
                         "minimum": 200,
                         "maximum": 200000,
                         "default": 12000,
-                        "description": "单条消息文本最多返回的字符数，默认 12000；超出会截断并提示。"
+                        "description": "单条消息文本最多返回的字符数，默认 12000；超出会截断并提示。若需单条消息完整正文，请用 get_message。"
                     }
                 },
                 "required": ["session_id"]
             }),
             handler: get_session,
+        },
+        Tool {
+            name: "get_message",
+            description: GET_MESSAGE_DESCRIPTION,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "要读取的消息 ID（全局唯一，如 search_messages / get_session / recall_task_context 返回的 messageId）。"
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "description": "可选：会话 ID；传入时校验该消息确实属于此会话。"
+                    }
+                },
+                "required": ["message_id"]
+            }),
+            handler: get_message,
         },
         Tool {
             name: "search_messages",
@@ -281,7 +300,7 @@ pub fn tool_defs() -> Vec<Tool> {
 
 
     #[test]
-    fn tool_definitions_expose_six_unique_tools() {
+    fn tool_definitions_expose_seven_unique_tools() {
         let defs = crate::tool_defs();
         let names: Vec<&str> = defs.iter().map(|tool| tool.name).collect();
         assert_eq!(
@@ -290,6 +309,7 @@ pub fn tool_defs() -> Vec<Tool> {
                 "search_sessions",
                 "list_sessions",
                 "get_session",
+                "get_message",
                 "search_messages",
                 "recall_task_context",
                 "list_workspaces"

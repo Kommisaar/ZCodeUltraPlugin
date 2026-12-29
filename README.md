@@ -2,7 +2,7 @@
 
 ZCode 插件集合与发布市场仓库。当前包含插件：
 
-- [**zcode-session-context**](plugins/zcode-session-context/README.md) — ZCode 历史会话检索与任务续接：MCP 工具（关键词/正则检索会话与消息、按项目召回用户原话）、`task-handoff` 技能、上下文用量提醒 hook。
+- [**zcode-session-context**](plugins/zcode-session-context/README.md) — ZCode 历史会话检索与任务续接：MCP 工具（关键词/正则检索会话与消息、单条消息全文读取、按项目召回用户原话）、`task-handoff` 技能、上下文用量提醒与压缩后提醒 hook。
 
 ## 仓库结构
 
@@ -10,7 +10,7 @@ ZCode 插件集合与发布市场仓库。当前包含插件：
 |---|---|
 | `crates/zcode-mcp-core` | 通用 MCP stdio 服务骨架（JSON-RPC 2.0、工具分发） |
 | `crates/zcode-session-core` | 会话检索与任务续接核心，分 `entry` / `mcp` / `logic` / `infra` 四层 |
-| `crates/zcode-session-context` | 插件入口二进制（MCP 服务 + `--regex-worker` / `--context-guard` 子命令） |
+| `crates/zcode-session-context` | 插件入口二进制（MCP 服务 + `--regex-worker` / `--context-guard` / `--compact-reminder` 子命令） |
 | `plugins/zcode-session-context` | 插件包（清单、`.mcp.json`、`skills/`、`commands/`、`hooks/`、README）；`bin/` 为构建产物，不入库 |
 | `scripts/` | 构建、打包与更新市场清单的脚本 |
 | `.github/workflows/` | CI（测试 + release 构建）与 Release（tag 发布） |

@@ -1,4 +1,4 @@
-//! 会话读取与消息检索工具：get_session / search_messages。
+//! 会话读取与消息检索工具：get_session / get_message / search_messages。
 
 use rusqlite::{params_from_iter, Connection};
 use serde_json::{json, Map, Value};
@@ -257,7 +257,7 @@ fn render_message(
         message.insert(
             "text".into(),
             Value::String(format!(
-                "{body}\n…[文本已截断，原文共 {length} 字符；可提高 max_message_chars 或用 message_id 重新读取]"
+                "{body}\n…[文本已截断，原文共 {length} 字符；可提高 max_message_chars 或用 get_message 读取完整消息]"
             )),
         );
         message.insert("textTruncated".into(), Value::Bool(true));
@@ -592,6 +592,141 @@ pub fn get_session(raw: Value) -> Result<Value, ToolError> {
             );
         }
         payload.insert("messages".into(), Value::Array(rendered));
+        Ok(Value::Object(payload))
+    })
+}
+
+fn full_tool_part(part: &Value) -> Value {
+    let state = part
+        .get("state")
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let tool = part
+        .get("tool")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+    let status = state
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let mut summary = Map::new();
+    summary.insert("tool".into(), Value::String(tool));
+    summary.insert("status".into(), Value::String(status));
+    for key in ["input", "output", "error"] {
+        let Some(value) = state.get(key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let empty = match value {
+            Value::String(text) => text.is_empty(),
+            Value::Object(map) => map.is_empty(),
+            Value::Array(items) => items.is_empty(),
+            _ => false,
+        };
+        if !empty {
+            summary.insert(key.to_string(), value.clone());
+        }
+    }
+    Value::Object(summary)
+}
+
+pub fn get_message(raw: Value) -> Result<Value, ToolError> {
+    let args = parse_args(raw, &["message_id", "session_id"])?;
+    let message_id = string_arg(&args, "message_id", true, 200)?
+        .ok_or_else(|| ToolError::new("缺少必填参数 message_id"))?;
+    let session_id = string_arg(&args, "session_id", false, 200)?;
+    with_cli_db(|conn| -> Result<Value, QueryError> {
+        let row = conn
+            .query_row(
+                "SELECT session_id, data, time_created FROM message WHERE id = ?",
+                [&message_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((actual_session_id, raw_data, time_created)) = row else {
+            return Err(QueryError::Tool(ToolError::new(format!(
+                "未找到消息 {message_id}。请确认 message_id 来自 search_messages / get_session / recall_task_context 的结果。"
+            ))));
+        };
+        if let Some(expected_session_id) = &session_id {
+            if expected_session_id != &actual_session_id {
+                return Err(QueryError::Tool(ToolError::new(format!(
+                    "消息 {message_id} 不属于会话 {expected_session_id}。"
+                ))));
+            }
+        }
+        let data: Value = raw_data
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(Value::Null);
+        if !is_visible_message(&data) {
+            return Err(QueryError::Tool(ToolError::new(format!(
+                "消息 {message_id} 不是可见消息（可能是隐藏/合成消息、时间线事件或仅含附件的消息）。"
+            ))));
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT data FROM part WHERE message_id = ? ORDER BY sequence, time_created, id",
+        )?;
+        let raw_parts: Vec<String> = stmt
+            .query_map([&message_id], |row| row.get::<_, Option<String>>(0))?
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+        let mut texts: Vec<String> = Vec::new();
+        let mut tools: Vec<Value> = Vec::new();
+        for raw_part in &raw_parts {
+            let Ok(part) = serde_json::from_str::<Value>(raw_part) else {
+                continue;
+            };
+            let Some(obj) = part.as_object() else {
+                continue;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(Value::String(text)) = obj.get("text") {
+                        texts.push(text.clone());
+                    }
+                }
+                Some("tool") => tools.push(full_tool_part(&part)),
+                _ => {}
+            }
+        }
+        if texts.is_empty() && tools.is_empty() {
+            return Err(QueryError::Tool(ToolError::new(format!(
+                "消息 {message_id} 没有可显示的正文或工具内容。"
+            ))));
+        }
+
+        let text = texts.join("\n");
+        let mut payload = Map::new();
+        payload.insert("sessionId".into(), Value::String(actual_session_id));
+        payload.insert("messageId".into(), Value::String(message_id.clone()));
+        payload.insert(
+            "role".into(),
+            data.get("role")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or_else(|| Value::String("unknown".to_string())),
+        );
+        payload.insert("timestamp".into(), message_timestamp(&data, time_created));
+        payload.insert("textLength".into(), json!(utf16_len(&text)));
+        payload.insert("text".into(), Value::String(text));
+        if !tools.is_empty() {
+            payload.insert("tools".into(), Value::Array(tools));
+        }
         Ok(Value::Object(payload))
     })
 }
@@ -1270,6 +1405,29 @@ mod tests {
             rusqlite::params![now, json!({"type": "text", "text": "anchor target"}).to_string()],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO message VALUES ('m3', 'sess_anchor', ?, 2, ?)",
+            rusqlite::params![json!({"role": "assistant"}).to_string(), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('m3p', 'm3', 'sess_anchor', 0, ?, ?)",
+            rusqlite::params![
+                now,
+                json!({
+                    "type": "tool",
+                    "tool": "Bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "printf hi"},
+                        "output": "full tool output",
+                        "error": "err detail"
+                    }
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
 
         conn.execute(
             "INSERT INTO session VALUES ('sess_hidden', NULL, 'D:/x', 'hidden', ?, ?, NULL, NULL, NULL, 'done')",
@@ -1334,6 +1492,33 @@ mod tests {
         let searched = search_messages(json!({"session_id": "sess_hidden", "query": "needle"})).unwrap();
         assert_eq!(searched["totalMatched"], 1);
         assert_eq!(searched["matches"][0]["messageId"], "h1");
+
+        let full_long = get_message(json!({"message_id": "m1"})).unwrap();
+        assert_eq!(full_long["sessionId"], "sess_anchor");
+        assert_eq!(full_long["messageId"], "m1");
+        assert_eq!(full_long["textLength"], 150_000);
+        assert_eq!(full_long["text"].as_str().unwrap().len(), 150_000);
+        assert!(full_long.get("tools").is_none());
+        let mismatch = get_message(json!({"message_id": "m1", "session_id": "sess_hidden"})).unwrap_err();
+        assert!(mismatch.message.contains("不属于会话"));
+
+        let tool_message = get_message(json!({"message_id": "m3"})).unwrap();
+        assert_eq!(tool_message["text"], "");
+        assert_eq!(tool_message["textLength"], 0);
+        let tools = tool_message["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["tool"], "Bash");
+        assert_eq!(tools[0]["status"], "completed");
+        assert_eq!(tools[0]["input"]["command"], "printf hi");
+        assert_eq!(tools[0]["output"], "full tool output");
+        assert_eq!(tools[0]["error"], "err detail");
+
+        let visible_message = get_message(json!({"message_id": "h1", "session_id": "sess_hidden"})).unwrap();
+        assert_eq!(visible_message["text"], "needle visible");
+        let hidden_message = get_message(json!({"message_id": "h2"})).unwrap_err();
+        assert!(hidden_message.message.contains("不是可见消息"));
+        let missing_message = get_message(json!({"message_id": "nope"})).unwrap_err();
+        assert!(missing_message.message.contains("未找到消息"));
 
         drop(_restore_db);
         drop(_restore_tasks);
