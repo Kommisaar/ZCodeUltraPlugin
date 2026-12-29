@@ -6,11 +6,11 @@
       "source": {
         "source": "url",
         "type": "zip",
-        "url": "https://github.com/Kommisaar/ZCodeUltraPlugins/releases/download/v0.7.2/zcode-session-context.zip",
-        "sha256": "9f46b7769fb88d43a71b76f8613280aa667e46da5bb2a743c2fd9b290f321b44",
+        "url": "https://github.com/Kommisaar/ZCodeUltraPlugins/releases/download/v0.7.3/zcode-session-context.zip",
+        "sha256": "099fde48a562ff7d9341d6d31a19e9b81e1a16fe936a67af02107f06d4907c60",
         "stripRoot": true
       },
-      "version": "0.7.2",
+      "version": "0.7.3",
       "description": "检索与召回 ZCode 历史会话并通过 MCP 工具提供给 agent：关键词搜索会话、列出最近会话、读取对话记录、在会话内按关键词或正则检索正文与工具调用内容，以及任务续接时按项目召回用户原话、变更/撤回候选并读取交接单。",
       "displayName": "ZCode Session Context",
       "displayName_i18n": {
